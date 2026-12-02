@@ -331,6 +331,9 @@ importers:
       tsrs:
         specifier: 'catalog:'
         version: 7.1.0-beta.tsrs6
+      tssae:
+        specifier: 0.2.3
+        version: 0.2.3
       typescript-7:
         specifier: 'catalog:'
         version: typescript@7.0.2
