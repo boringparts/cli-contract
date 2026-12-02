@@ -7,16 +7,18 @@ import type {
   SyntaxRef,
 } from "@boringparts/verule";
 
+import {
+  cliApiDeclarations,
+  contains,
+  containers,
+  isConstBinding,
+} from "./cli-api.ts";
+
 export const source = (at: DiagnosticLocation, message: string): Evidence => ({
   kind: "source",
   at,
   message,
 });
-const contains = (outer: DiagnosticLocation, inner: DiagnosticLocation) =>
-  outer.file === inner.file &&
-  outer.start <= inner.start &&
-  inner.end <= outer.end;
-
 const functions = new Set([
   "FunctionDeclaration",
   "FunctionExpression",
@@ -24,9 +26,6 @@ const functions = new Set([
   "MethodDeclaration",
   "Constructor",
 ]);
-const entries = ["packages/lib/src/index.ts", "packages/lib/dist/index.d.ts"];
-const apiNames = new Set(["defineCli", "parseCliInvocation", "executeCli"]);
-
 type Binding = { actual: Value; scope: DiagnosticLocation };
 export type Value = {
   ref: SyntaxRef;
@@ -39,48 +38,65 @@ type Trace<T> = {
   evidence: Evidence[];
 };
 
-/** Bind public symbols once per TS project. In a consumer the package's declarations
- * may be outside the configured file list, so use its actual import bindings too. */
+/** Bind calls to the public exports selected by this TypeScript project. */
 export async function identityFlow(ctx: RuleContext) {
-  const roles = new Map<string, string>();
-  const dependencies = await ctx.moduleDependencies();
-  const bindings = dependencies
-    .filter((d) => d.specifier === "@boringparts/cli-contract")
-    .flatMap((d) => d.bindings)
-    .filter(
-      (b) => !b.isTypeOnly && b.importedName && apiNames.has(b.importedName),
-    );
-  const exported = await ctx.findSyntax({
-    kinds: ["ExportSpecifier"],
-    files: entries.filter((f) => ctx.project.sourceFiles.includes(f)),
-  });
-  const symbols = [
-    ...bindings.map((b) => ({ ref: b.syntax, name: b.importedName })),
-    ...exported
-      .filter((n) => apiNames.has(n.text))
-      .map((n) => ({ ref: n.ref, name: n.text })),
-  ];
-  const declarations = await ctx.resolveDeclarations(symbols.map((s) => s.ref));
-  for (const [i, symbol] of symbols.entries()) {
-    const declaration = declarations[i]?.declaration;
-    if (declaration && symbol.name)
-      roles.set(declaration.handleId, symbol.name);
-  }
-
+  const roles = new Map(
+    (
+      await cliApiDeclarations(ctx, [
+        "defineCli",
+        "parseCliInvocation",
+        "executeCli",
+      ])
+    ).flatMap((d) =>
+      d.declaration && d.name
+        ? [[d.declaration.handleId, d.name] as const]
+        : [],
+    ),
+  );
   const nodes = [...roles.values()].includes("executeCli")
     ? await ctx.findSyntax({ kinds: ["CallExpression"] })
     : [];
   const resolved = await ctx.resolveCalls(
     nodes.map((n) => n.ref),
-    {
-      select: { calleeDeclaration: true, signature: true },
-    },
+    { select: { calleeDeclaration: true, signature: true } },
   );
+  // An unrelated implementation can have the public function's type. Follow only
+  // immutable aliases of the exported value when the callee is a local declaration.
+  const resolvedRoles = new Map<string, string | undefined>(roles);
+  async function roleOf(decl: DeclarationRef): Promise<string | undefined> {
+    if (resolvedRoles.has(decl.handleId))
+      return resolvedRoles.get(decl.handleId);
+    resolvedRoles.set(decl.handleId, undefined);
+    const node = await syntax(decl);
+    if (
+      node?.kind !== "VariableDeclaration" ||
+      !node.initializer ||
+      !node.location ||
+      !isConstBinding(await containers(ctx, node.location))
+    )
+      return;
+    const init = await syntax(node.initializer);
+    if (
+      init?.kind !== "Identifier" &&
+      init?.kind !== "PropertyAccessExpression"
+    )
+      return;
+    const [target] = await ctx.resolveDeclarations([node.initializer]);
+    const actual = target?.declaration
+      ? await roleOf(target.declaration)
+      : undefined;
+    resolvedRoles.set(decl.handleId, actual);
+    return actual;
+  }
+  for (const call of resolved) {
+    if (call.calleeDeclaration) await roleOf(call.calleeDeclaration);
+  }
   const calls = new Map(
     nodes.map((node, i) => {
       const row = resolved[i];
       const role =
-        row?.calleeDeclaration && roles.get(row.calleeDeclaration.handleId);
+        row?.calleeDeclaration &&
+        resolvedRoles.get(row.calleeDeclaration.handleId);
       return [
         node.ref.handleId,
         { node, call: row?.call, signature: row?.signature, role },
@@ -109,25 +125,6 @@ export async function identityFlow(ctx: RuleContext) {
     });
     return decl;
   }
-  async function containers(at: DiagnosticLocation) {
-    const nodes = await ctx.findSyntax({
-      range: {
-        file: at.file,
-        start: at.start,
-        end: at.start + 1,
-        match: "intersects",
-      },
-    });
-    return nodes
-      .filter((n) => contains(n.location, at))
-      .sort(
-        (a, b) =>
-          a.location.end -
-          a.location.start -
-          (b.location.end - b.location.start),
-      );
-  }
-
   async function soleCallee(ref: SyntaxRef) {
     const call = callOf(ref)?.call;
     if (!call) return;
@@ -216,13 +213,9 @@ export async function identityFlow(ctx: RuleContext) {
           continue;
         }
         if (decl.kind !== "VariableDeclaration") break;
-        const enclosing = await containers(decl.location);
-        // Verule projects declaration lists but does not expose const/let flags.
-        const list = enclosing.find(
-          (n) => n.kind === "VariableDeclarationList",
-        );
+        const enclosing = await containers(ctx, decl.location);
         const initializer = (await syntax(decl.syntax))?.initializer;
-        if (!list?.text.startsWith("const") || !initializer) break;
+        if (!isConstBinding(enclosing) || !initializer) break;
         const scope = enclosing.find(
           (n) =>
             functions.has(n.kind) ||
@@ -316,7 +309,7 @@ export async function identityFlow(ctx: RuleContext) {
       return false;
     const [owner, parse, execute] = await Promise.all(
       [l.location, parseAt, executeAt].map(async (at) =>
-        (await containers(at)).find((n) => functions.has(n.kind)),
+        (await containers(ctx, at)).find((n) => functions.has(n.kind)),
       ),
     );
     if (

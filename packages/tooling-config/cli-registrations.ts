@@ -5,44 +5,107 @@ import {
   syntaxLocationOf,
 } from "@boringparts/verule";
 
-// Follow the public re-export in the entry TypeScript actually resolved, including .d.ts consumers.
-async function contractFiles(ctx: RuleContext) {
-  const entries = new Set<string>();
-  for (const dep of await ctx.moduleDependencies({
-    kinds: ["import", "export"],
-  })) {
-    if (dep.specifier !== "@boringparts/cli-contract") continue;
-    const file =
-      dep.declarationFile ??
-      (dep.status === "resolved" ? dep.targetFile : null);
-    if (file) entries.add(file);
-  }
-  if (!entries.size) return entries;
-  const exports = await ctx.findSyntax({
-    files: [...entries],
-    kinds: ["ExportSpecifier", "FunctionDeclaration"],
-    textIncludes: ["defineCli"],
+import {
+  cliApiDeclarations,
+  contains,
+  containers,
+  isConstBinding,
+} from "./cli-api.ts";
+
+/** Resolve an options object only while each alias hands it directly to its
+ * next use. Another use may mutate a property or expose it to a writer. */
+async function objectLiteral(
+  ctx: RuleContext,
+  value: SyntaxRef,
+  seen = new Set<string>(),
+): Promise<SyntaxRef | undefined> {
+  if (seen.has(value.handleId)) return;
+  seen.add(value.handleId);
+  const [node] = await ctx.syntaxOf([value], {
+    select: { kind: true, text: true, expression: true },
   });
-  const declarations = await ctx.resolveDeclarations(
-    exports.map((node) => node.ref),
-    { select: { name: true, location: true } },
-  );
-  return new Set(
-    declarations.flatMap((d) =>
-      d.name === "defineCli" && d.location ? [d.location.file] : [],
-    ),
-  );
+  if (node?.kind === "ObjectLiteralExpression") return value;
+  if (
+    node?.expression &&
+    ["ParenthesizedExpression", "AsExpression", "SatisfiesExpression"].includes(
+      node.kind ?? "",
+    )
+  )
+    return objectLiteral(ctx, node.expression, seen);
+  if (node?.kind !== "Identifier" || !node.text) return;
+  const [decl] = await ctx.resolveDeclarations([value], {
+    select: { kind: true, location: true, syntax: true },
+  });
+  if (decl?.kind !== "VariableDeclaration" || !decl.location || !decl.syntax)
+    return;
+  const enclosing = await containers(ctx, decl.location);
+  if (
+    !isConstBinding(enclosing) ||
+    enclosing.some(
+      (n) => n.kind === "VariableStatement" && /^export\b/u.test(n.text),
+    )
+  )
+    return;
+  const [binding] = await ctx.syntaxOf([decl.syntax], {
+    select: { name: true, initializer: true },
+  });
+  if (!binding?.initializer || !binding.name) return;
+  const scope = enclosing.find((n) => n.kind === "Block");
+  const uses = await ctx.findSyntax({
+    ...(scope ? { range: scope.location } : { files: [decl.location.file] }),
+    kinds: ["Identifier"],
+    textIncludes: [node.text],
+  });
+  if (
+    uses.some(
+      (n) =>
+        n.text === node.text &&
+        n.ref.handleId !== binding.name?.handleId &&
+        n.ref.handleId !== value.handleId,
+    )
+  )
+    return;
+  return objectLiteral(ctx, binding.initializer, seen);
 }
 
 async function propertyValues(
   ctx: RuleContext,
   value: SyntaxRef,
   names?: readonly string[],
-  visited = new Set<string>(),
 ): Promise<SyntaxRef[]> {
-  if (visited.has(value.handleId)) return [];
-  const seen = new Set(visited).add(value.handleId);
-  const [type] = await ctx.typeAt([value]);
+  const literal = await objectLiteral(ctx, value);
+  if (!literal) return [];
+  const [object] = await ctx.syntaxOf([literal], {
+    select: { location: true },
+  });
+  if (!object?.location) return [];
+  const nodes = await ctx.findSyntax({ range: object.location });
+  // A spread or computed key may replace any preceding callback. Keep only
+  // explicit properties after the last such write and expose the uncertain part.
+  let memberEnd = -1;
+  let uncertainEnd = -1;
+  for (const node of [...nodes].sort(
+    (a, b) =>
+      a.location.start - b.location.start || b.location.end - a.location.end,
+  )) {
+    if (
+      node.ref.handleId === literal.handleId ||
+      node.location.start < memberEnd
+    )
+      continue;
+    memberEnd = node.location.end;
+    const [key] = node.name
+      ? await ctx.syntaxOf([node.name], { select: { kind: true } })
+      : [];
+    if (
+      node.kind === "SpreadAssignment" ||
+      key?.kind === "ComputedPropertyName"
+    ) {
+      uncertainEnd = memberEnd;
+      recordUnresolved(ctx, node.ref, node.location);
+    }
+  }
+  const [type] = await ctx.typeAt([literal]);
   if (!type) return [];
   const [shape] = await ctx.projectTypes([type.ref], {
     select: { properties: true },
@@ -51,32 +114,24 @@ async function propertyValues(
     f.declaration && (!names || names.includes(f.name)) ? [f.declaration] : [],
   );
   const members = await ctx.syntaxOf(fields, {
-    select: { kind: true, name: true, initializer: true },
+    select: { kind: true, name: true, initializer: true, location: true },
   });
-  const values: SyntaxRef[] = [];
-  for (const member of members) {
+  return members.flatMap((member) => {
+    if (
+      !member.location ||
+      !object.location ||
+      !contains(object.location, member.location) ||
+      member.location.start < uncertainEnd
+    )
+      return [];
+
     const source =
       member.kind === "MethodDeclaration"
         ? member.syntax
         : (member.initializer ??
           (member.kind === "ShorthandPropertyAssignment" ? member.name : null));
-    if (source) values.push(source);
-    else if (member.kind === "PropertySignature" && member.name) {
-      const [field] = await ctx.syntaxOf([member.name], {
-        select: { text: true },
-      });
-      if (!field?.text) continue;
-      const [origins] = await ctx.resolveInstances([value]);
-      if (origins?.status !== "proved") continue;
-      for (const { originSyntax } of origins.instances) {
-        if (originSyntax)
-          values.push(
-            ...(await propertyValues(ctx, originSyntax, [field.text], seen)),
-          );
-      }
-    }
-  }
-  return values;
+    return source ? [source] : [];
+  });
 }
 
 async function functionAt(
@@ -87,16 +142,40 @@ async function functionAt(
   if (seen.has(source.handleId)) return undefined;
   seen.add(source.handleId);
   const [node] = await ctx.syntaxOf([source], {
-    select: { body: true, initializer: true, kind: true },
+    select: {
+      body: true,
+      initializer: true,
+      kind: true,
+      location: true,
+      name: true,
+      expression: true,
+    },
   });
   if (node?.body) return source;
-  if (node?.initializer) return functionAt(ctx, node.initializer, seen);
-  if (node?.kind === "PropertyAccessExpression") {
-    const [instance] = await ctx.resolveInstances([source]);
-    if (instance?.status === "proved" && instance.instances.length === 1) {
-      const origin = instance.instances[0]?.originSyntax;
-      if (origin && !seen.has(origin.handleId))
-        return functionAt(ctx, origin, seen);
+  if (node?.initializer) {
+    if (
+      node.kind === "VariableDeclaration" &&
+      (!node.location || !isConstBinding(await containers(ctx, node.location)))
+    )
+      return;
+    return functionAt(ctx, node.initializer, seen);
+  }
+  if (
+    node?.kind === "PropertyAccessExpression" &&
+    node.expression &&
+    node.name
+  ) {
+    const [name] = await ctx.syntaxOf([node.name], { select: { text: true } });
+    if (!name?.text) return;
+    const [receiver] = await ctx.resolveDeclarations([node.expression], {
+      select: { syntax: true },
+    });
+    const [declaration] = receiver?.syntax
+      ? await ctx.syntaxOf([receiver.syntax], { select: { kind: true } })
+      : [];
+    if (declaration?.kind !== "SourceFile") {
+      const [member] = await propertyValues(ctx, node.expression, [name.text]);
+      return member ? functionAt(ctx, member, seen) : undefined;
     }
   }
   const [declaration] = await ctx.resolveDeclarations([source], {
@@ -113,7 +192,9 @@ type Registration = { callback: SyntaxRef; at: DiagnosticLocation };
 export async function registeredCallbacks(
   ctx: RuleContext,
 ): Promise<Registration[]> {
-  const files = await contractFiles(ctx);
+  const files = new Set(
+    (await cliApiDeclarations(ctx, ["defineCli"])).map((d) => d.location?.file),
+  );
   if (!files.size) return [];
   const nodes = await ctx.findSyntax({ kinds: ["CallExpression"] });
   const calls = await ctx.resolveCalls(
