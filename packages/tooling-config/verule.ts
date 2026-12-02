@@ -12,5 +12,10 @@ export default defineConfig({
     "packages/lib/tsconfig.json",
     "packages/example/tsconfig.json",
   ],
-  rules: [packageFsBoundary, cliNoGlobalOutput, cliNoProcessExit, invocationContractIdentity],
+  rules: [
+    packageFsBoundary,
+    cliNoGlobalOutput,
+    cliNoProcessExit,
+    invocationContractIdentity,
+  ],
 });
