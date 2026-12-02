@@ -1,5 +1,11 @@
 # @boringparts/cli-contract
 
+## 0.7.1
+
+### Patch Changes
+
+- Show `schemaFieldSetMismatch`, the command name, and the missing field in the top-level TypeScript 7 editor diagnostic when a command omits a required raw input field. This applies to both NodeNext and Bundler module resolution.
+
 ## 0.7.0
 
 ### Minor Changes
