@@ -1,6 +1,6 @@
 {
   "name": "@boringparts/cli-contract",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Catch unhandled CLI outcomes at compile time.",
   "keywords": [
     "cli",
