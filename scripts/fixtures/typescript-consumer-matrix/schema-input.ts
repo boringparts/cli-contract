@@ -3,6 +3,7 @@ import {
   helpCapability,
   text,
   type CompletionTextPresenter,
+  type OutputExecutionFactory,
   type TextPresenterContext,
 } from "@boringparts/cli-contract";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
@@ -172,6 +173,49 @@ const valibotCli = defineCli()({
     },
   },
 });
+
+const byCount = {
+  fields: {
+    count: { kind: "valueOption", longOption: "--count", description: "Count" },
+  },
+  input: z.object({ count: z.string() }),
+} as const;
+const byName = {
+  fields: {
+    name: { kind: "valueOption", longOption: "--name", description: "Name" },
+  },
+  input: z.object({ name: z.string() }),
+} as const;
+declare const useCount: boolean;
+const selected = useCount ? byCount : byName;
+const lookup = {
+  name: "lookup",
+  description: "Look up by the selected field",
+  fields: selected.fields,
+  input: selected.input,
+  outputs({
+    atomic,
+  }: OutputExecutionFactory<"lookup", undefined, typeof selected.input>) {
+    const operation = atomic({
+      success: { kind: "completion" },
+      failures: {},
+      handler: ({ outcome }) => outcome.completion(),
+    });
+    return {
+      modes: {
+        structured: operation.structured({ description: "Structured output" }),
+      },
+    };
+  },
+} as const;
+const define = defineCli();
+define({
+  root: "lookup",
+  help: helpCapability(),
+  usageFailureExitCode: 64,
+  commands: { lookup: { kind: "rootCommand", ...lookup } },
+});
+define.command("lookup")({ kind: "command", parent: "workspace", ...lookup });
 
 void zodCli;
 void valibotCli;

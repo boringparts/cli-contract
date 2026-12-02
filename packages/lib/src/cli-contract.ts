@@ -3940,7 +3940,11 @@ type DeclaredInputKeys<Input> = Input extends unknown
     : Extract<keyof Input, string>
   : never;
 
-type MissingDeclaredInputFields<Fields, Input> = keyof Fields extends never
+// Disjoint field tables have no common keys, but each branch still declares a field.
+type MissingDeclaredInputFields<Fields, Input> = [
+  keyof Fields,
+  EmptyRawObject,
+] extends [never, Fields]
   ? EmptyRawObject extends Input
     ? KnownInputKeys<Input>
     : DistributedInputStringKeys<Input>
