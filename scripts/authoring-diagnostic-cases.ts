@@ -576,24 +576,28 @@ const authoringDiagnosticCases: readonly AuthoringDiagnosticCase[] = [
       kind: "copy",
     },
     common: {
-      required: [],
+      required: [
+        'command: "missingRawField"',
+        'command: "missingUnionRawField"',
+        'location: "input"',
+        'missingFields: "count";',
+      ],
+      requiredAny: [
+        'missingFields: "name" | "count"',
+        'missingFields: "count" | "name"',
+      ],
       codes: [
         {
           code: "schemaFieldSetMismatch",
           cliMultiplicity: 2,
+          languageServiceRequired: true,
         },
       ],
     },
     cli: {
       kind: "fieldSet",
       expectedDiagnostics: 2,
-      required: [
-        "missingFields:",
-        '"name"',
-        '"count"',
-        'command: "missingRawField"',
-        'command: "missingUnionRawField"',
-      ],
+      required: [],
       forbidden: [
         "No overload matches this call",
         "implicitly has an 'any'",
@@ -602,10 +606,7 @@ const authoringDiagnosticCases: readonly AuthoringDiagnosticCase[] = [
     },
     languageService: {
       count: 2,
-      required: [
-        'MissingRootFallbackFieldsContract<"missingRawField"',
-        'MissingRootFallbackFieldsContract<"missingUnionRawField"',
-      ],
+      required: [],
     },
   },
   {
@@ -1921,29 +1922,22 @@ async function verifyFieldSetDiagnostic(
   const forbidden = cli.forbidden ?? [];
   const [code] = expectedCliCodes(diagnostic);
   const brandedCount =
-    observation.diagnostics.split(`ContractTypeError<"${code}"`).length - 1;
-  // The compact leaf form gives TS 6 and TS 7 a common TS2345 position at the
-  // command definition argument (the root form diverged to a TS2769 overload at
-  // the define call). The branded field evidence stays unsuppressed in both.
-  // TS 6 prints it on the first message line; TS 7 nests it one level deeper
-  // under the MissingRootFallbackFieldsContract wrapper elaboration, so the
-  // field evidence is asserted on the whole diagnostic while the editor
-  // first-level check below covers the wrapper that names the command.
+    observation.firstLevel.split(`ContractTypeError<"${code}"`).length - 1;
   if (
     observation.status === 0 ||
     observation.headers.length !== cli.expectedDiagnostics ||
     observation.allHeaders.length !== observation.headers.length ||
     observation.headers.some((header) => !header.includes(": error TS2345:")) ||
     brandedCount !== cli.expectedDiagnostics ||
-    required.some((fragment) => !observation.diagnostics.includes(fragment)) ||
+    required.some((fragment) => !observation.firstLevel.includes(fragment)) ||
     requiredAnyGroups.some(
       (group) =>
-        !group.some((fragment) => observation.diagnostics.includes(fragment)),
+        !group.some((fragment) => observation.firstLevel.includes(fragment)),
     ) ||
     forbidden.some((fragment) => observation.diagnostics.includes(fragment))
   ) {
     throw new Error(
-      `Field-set diagnostic did not expose local contract evidence at the command definition\n${observation.diagnostics}`,
+      `Field-set diagnostic first level did not expose local contract evidence at the command definition\n${observation.firstLevel}`,
     );
   }
 }

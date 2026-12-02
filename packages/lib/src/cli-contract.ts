@@ -3954,21 +3954,7 @@ type DistributedInputStringKeys<Input> = Input extends unknown
   ? Extract<keyof Input, string>
   : never;
 
-type MissingRootFallbackFieldsContract<
-  Command extends string,
-  InputSchema extends ContractSchema,
-> = ContractTypeError<
-  "schemaFieldSetMismatch",
-  Readonly<{
-    readonly command: Command;
-    readonly location: "input";
-    readonly missingFields: DistributedInputStringKeys<
-      ContractSchemaInput<InputSchema>
-    >;
-    readonly unexpectedFields: never;
-  }>
->;
-
+// Keep the branded error inline so editors show the missing keys at the call site.
 type RootFallbackRawFieldInputContract<
   Command extends string,
   Fields extends FieldDefinitions,
@@ -3977,7 +3963,17 @@ type RootFallbackRawFieldInputContract<
   FieldsOmitted<Fields> extends true
     ? EmptyRawObject extends ContractSchemaInput<InputSchema>
       ? unknown
-      : MissingRootFallbackFieldsContract<Command, InputSchema>
+      : ContractTypeError<
+          "schemaFieldSetMismatch",
+          Readonly<{
+            readonly command: Command;
+            readonly location: "input";
+            readonly missingFields: DistributedInputStringKeys<
+              ContractSchemaInput<InputSchema>
+            >;
+            readonly unexpectedFields: never;
+          }>
+        >
     : RawFieldInputContract<Command, Fields, InputSchema>;
 
 type RootNodeFromCommands<Root extends string, Commands> =
