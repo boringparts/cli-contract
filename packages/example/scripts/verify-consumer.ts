@@ -10,7 +10,6 @@ interface Manifest {
   name: string;
   version?: string;
   type?: string;
-  engines?: Record<string, string>;
   scripts?: Record<string, string>;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
@@ -32,7 +31,7 @@ export async function verifyExample(
   if (typeof coreVersion !== "string")
     throw new Error("The public core package metadata has no version");
   if (packedTarball === undefined) verifyPublishedSource(coreVersion);
-  const runtimeVersions = resolveTargetRuntimes(example, requestedNodeVersion);
+  const runtimeVersions = resolveTargetRuntimes(requestedNodeVersion);
   for (const runtimeVersion of runtimeVersions) {
     await verifyExampleOnRuntime(
       example,
@@ -45,7 +44,6 @@ export async function verifyExample(
 }
 
 function resolveTargetRuntimes(
-  example: Manifest,
   requestedNodeVersion?: string,
 ): readonly string[] {
   if (requestedNodeVersion !== undefined) {
@@ -61,19 +59,19 @@ function resolveTargetRuntimes(
       `Public core package engines.node must use >=x.y.z lower bound, got ${coreEngineRange}`,
     );
   }
-  const exampleEngineRange = example.engines?.node;
-  const baselineMatch =
-    typeof exampleEngineRange === "string"
-      ? /^(?:\^|>=)?(\d+\.\d+\.\d+)$/.exec(exampleEngineRange)
-      : null;
-  if (baselineMatch === null || baselineMatch[1] === undefined) {
+  const workspaceRuntime = runCommand(
+    "pnpm",
+    ["--workspace-root", "pkg", "get", "devEngines.runtime.version"],
+    exampleRoot,
+  ).trim();
+  if (!/^\d+\.\d+\.\d+$/.test(workspaceRuntime)) {
     throw new Error(
-      `Example package engines.node must contain an x.y.z baseline, got ${String(exampleEngineRange)}`,
+      `Root package.json devEngines.runtime.version must be an exact x.y.z version, got ${workspaceRuntime}`,
     );
   }
-  return minimumMatch[1] === baselineMatch[1]
+  return minimumMatch[1] === workspaceRuntime
     ? [minimumMatch[1]]
-    : [minimumMatch[1], baselineMatch[1]];
+    : [minimumMatch[1], workspaceRuntime];
 }
 
 async function verifyExampleOnRuntime(
@@ -387,7 +385,6 @@ async function manifestAt(directory: string): Promise<Manifest> {
     typeof value.name !== "string" ||
     (value.version !== undefined && typeof value.version !== "string") ||
     (value.type !== undefined && typeof value.type !== "string") ||
-    (value.engines !== undefined && !isStringRecord(value.engines)) ||
     (value.scripts !== undefined && !isStringRecord(value.scripts)) ||
     (value.dependencies !== undefined && !isStringRecord(value.dependencies)) ||
     (value.devDependencies !== undefined &&
@@ -398,7 +395,6 @@ async function manifestAt(directory: string): Promise<Manifest> {
   return {
     ...value,
     name: value.name,
-    ...(value.engines === undefined ? {} : { engines: value.engines }),
     ...(value.scripts === undefined ? {} : { scripts: value.scripts }),
     ...(value.version === undefined ? {} : { version: value.version }),
     ...(value.type === undefined ? {} : { type: value.type }),

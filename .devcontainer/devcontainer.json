@@ -1,6 +1,6 @@
 {
   "build": {
-    "args": { "NODE_VERSION": "26.13.0" },
+    "args": { "NODE_VERSION": "26.14.0" },
     "dockerfile": "Dockerfile"
   },
   "customizations": {

@@ -21,33 +21,27 @@ export async function readRuntimeMetadata(
   repositoryRoot: string,
   corePackage: string,
 ): Promise<RuntimeMetadata> {
-  const publicManifestRaw = captureCommand(
-    "pnpm",
-    [
-      "--silent",
-      "--filter",
-      corePackage,
-      "exec",
-      "node",
-      "--input-type=module",
-      "-e",
-      'import metadata from "@boringparts/cli-contract/package.json" with { type: "json" }; process.stdout.write(JSON.stringify(metadata));',
-    ],
-    repositoryRoot,
-  );
-  const publicManifest = parseJsonObject(
-    publicManifestRaw,
-    `${corePackage} package.json`,
-  );
-  const publicEngines = requiredRecord(
-    publicManifest,
-    "engines",
-    `${corePackage} package.json`,
+  const publicRuntime = parseJsonObject(
+    captureCommand(
+      "pnpm",
+      [
+        "--silent",
+        "--filter",
+        corePackage,
+        "exec",
+        "node",
+        "-p",
+        "JSON.stringify({ enginesNode: require(process.argv[1]).engines.node, nodeTypes: require('@types/node/package.json').version })",
+        `${corePackage}/package.json`,
+      ],
+      repositoryRoot,
+    ),
+    `${corePackage} runtime metadata`,
   );
   const expectedEnginesNode = requiredString(
-    publicEngines,
-    "node",
-    `${corePackage} engines`,
+    publicRuntime,
+    "enginesNode",
+    `${corePackage} runtime metadata`,
   );
   const minimumMatch = /^>=((\d+)\.\d+\.\d+)$/.exec(expectedEnginesNode);
   if (
@@ -62,43 +56,25 @@ export async function readRuntimeMetadata(
   const minimumRuntime = minimumMatch[1];
   const minimumMajor = minimumMatch[2];
 
-  const publicDevDependencies = requiredRecord(
-    publicManifest,
-    "devDependencies",
-    `${corePackage} package.json`,
-  );
+  // Resolve the package's installed types before leaving the workspace's catalogs.
   const minimumNodeTypes = requiredString(
-    publicDevDependencies,
-    "@types/node",
-    `${corePackage} devDependencies`,
+    publicRuntime,
+    "nodeTypes",
+    `${corePackage} runtime metadata`,
   );
 
-  const rootManifest = parseJsonObject(
-    await readFile(resolve(repositoryRoot, "package.json"), "utf8"),
-    "root package.json",
-  );
-  const rootEngines = requiredRecord(
-    rootManifest,
-    "engines",
-    "root package.json",
-  );
-  const workspaceEnginesNode = requiredString(
-    rootEngines,
-    "node",
-    "root engines",
-  );
-  const workspaceMatch = /^((\d+)\.\d+\.\d+)$/.exec(workspaceEnginesNode);
-  if (
-    workspaceMatch === null ||
-    workspaceMatch[1] === undefined ||
-    workspaceMatch[2] === undefined
-  ) {
+  const workspaceRuntime = captureCommand(
+    "pnpm",
+    ["--workspace-root", "pkg", "get", "devEngines.runtime.version"],
+    repositoryRoot,
+  ).trim();
+  const workspaceMatch = /^(\d+)\.\d+\.\d+$/.exec(workspaceRuntime);
+  if (workspaceMatch === null || workspaceMatch[1] === undefined) {
     throw new Error(
-      `Root package.json engines.node must be an exact x.y.z version, got ${workspaceEnginesNode}`,
+      `Root package.json devEngines.runtime.version must be an exact x.y.z version, got ${workspaceRuntime}`,
     );
   }
-  const workspaceRuntime = workspaceMatch[1];
-  const workspaceMajor = workspaceMatch[2];
+  const workspaceMajor = workspaceMatch[1];
   if (minimumRuntime === workspaceRuntime || minimumMajor === workspaceMajor) {
     throw new Error(
       `Minimum promised runtime (${minimumRuntime}) and workspace baseline (${workspaceRuntime}) must have distinct versions and majors`,
