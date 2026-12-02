@@ -925,9 +925,8 @@ type AtomicHandlerResult<
     readonly kind: "data";
     readonly variants: infer Variants extends DeclaredVariants;
   }>
-    ?
-        | DataFactUnion<Command, Variants>
-        | FailureFactUnion<Command, NoInfer<Failures>>
+    ? | DataFactUnion<Command, Variants>
+      | FailureFactUnion<Command, NoInfer<Failures>>
     : CompletionFact<Command> | FailureFactUnion<Command, NoInfer<Failures>>;
 
 type AtomicSuccessNameContract<Command extends string, Success> =
@@ -1127,9 +1126,8 @@ type AtomicOutputModeResult<Command extends string, Mode> =
             readonly kind: "data";
             readonly variants: infer Variants extends DataVariantDefinitions;
           }>
-        ?
-            | DataFactUnion<Command, Variants, "output">
-            | FailureFactUnion<Command, Failures, "output">
+        ? | DataFactUnion<Command, Variants, "output">
+          | FailureFactUnion<Command, Failures, "output">
         : never
     : never;
 
@@ -1460,16 +1458,14 @@ export type UsageFact<
   Fields extends FieldDefinitions = FieldDefinitions,
   Input = unknown,
 > = string extends keyof Fields
-  ?
-      | PresentUsageFact<string>
-      | Readonly<{
-          readonly kind: "equals";
-          readonly field: string;
-          readonly value: boolean | string;
-        }>
-  :
-      | PresentUsageFact<Extract<keyof Fields, string>>
-      | EqualsUsageFact<Fields, Input>;
+  ? | PresentUsageFact<string>
+    | Readonly<{
+        readonly kind: "equals";
+        readonly field: string;
+        readonly value: boolean | string;
+      }>
+  : | PresentUsageFact<Extract<keyof Fields, string>>
+    | EqualsUsageFact<Fields, Input>;
 
 /** Rejects the invocation when all listed facts hold together; `all` keeps its non-empty order and duplicates. */
 export interface ForbiddenCombinationUsageConstraint<
@@ -1858,11 +1854,10 @@ type NormalizeNarrowStrings<Value> =
       : [Exclude<Value, undefined>] extends [readonly unknown[]]
         ? IsUnion<Exclude<Value, undefined>> extends true
           ? Value
-          :
-              | NormalizeNarrowStringArray<
-                  Extract<Exclude<Value, undefined>, readonly unknown[]>
-                >
-              | (undefined extends Value ? undefined : never)
+          : | NormalizeNarrowStringArray<
+                Extract<Exclude<Value, undefined>, readonly unknown[]>
+              >
+            | (undefined extends Value ? undefined : never)
         : NormalizeNarrowStringLeaf<Value>;
 
 type IncompatibleRawInputKeys<Fields extends FieldDefinitions, Input> = {
@@ -2180,9 +2175,8 @@ type StaticallyKnownTupleSuffixItems<Items extends readonly unknown[]> = [
   ? never
   : string extends LastRequiredTupleItem<Items>
     ? StaticallyKnownTupleSuffixItems<PopRequiredTupleItem<Items>>
-    :
-        | LastRequiredTupleItem<Items>
-        | StaticallyKnownTupleSuffixItems<PopRequiredTupleItem<Items>>;
+    : | LastRequiredTupleItem<Items>
+      | StaticallyKnownTupleSuffixItems<PopRequiredTupleItem<Items>>;
 
 type StaticallyKnownUsageFact<Fact> =
   Fact extends Readonly<{
@@ -2733,12 +2727,11 @@ type CountFieldSuffixDuplicates<Fields extends readonly unknown[], Seen> = [
       : IsUnion<Field> extends true
         ? CountFieldSuffixDuplicates<PopRequiredTupleItem<Fields>, Seen>
         : Field extends Seen
-          ?
-              | Field
-              | CountFieldSuffixDuplicates<
-                  PopRequiredTupleItem<Fields>,
-                  Seen | Field
-                >
+          ? | Field
+            | CountFieldSuffixDuplicates<
+                PopRequiredTupleItem<Fields>,
+                Seen | Field
+              >
           : CountFieldSuffixDuplicates<
               PopRequiredTupleItem<Fields>,
               Seen | Field
@@ -2991,11 +2984,10 @@ type StaticallyGuaranteedUsageTupleSuffixFields<
             PopRequiredTupleItem<Fields>
           >
         : Field extends string
-          ?
-              | Field
-              | StaticallyGuaranteedUsageTupleSuffixFields<
-                  PopRequiredTupleItem<Fields>
-                >
+          ? | Field
+            | StaticallyGuaranteedUsageTupleSuffixFields<
+                PopRequiredTupleItem<Fields>
+              >
           : StaticallyGuaranteedUsageTupleSuffixFields<
               PopRequiredTupleItem<Fields>
             >
@@ -4471,88 +4463,83 @@ type VersionCapabilityIssues<Definition> =
     ? never
     : Definition extends unknown
       ? IsPlainObjectForTypeCheck<Definition> extends true
-        ?
-            | CapabilityUnknownPropertyIssues<
-                Definition,
-                "version",
-                (typeof definitionPropertyKeys.capability.version)[number]
-              >
-            | (Definition extends Readonly<{ readonly value: infer Value }>
-                ? [Value] extends [TextLine]
-                  ? never
-                  : ContractTypeError<
-                      "invalidVersionValue",
-                      Readonly<{
-                        readonly path: readonly ["version", "value"];
-                        readonly received: Value;
-                      }>
-                    >
+        ? | CapabilityUnknownPropertyIssues<
+              Definition,
+              "version",
+              (typeof definitionPropertyKeys.capability.version)[number]
+            >
+          | (Definition extends Readonly<{ readonly value: infer Value }>
+              ? [Value] extends [TextLine]
+                ? never
                 : ContractTypeError<
                     "invalidVersionValue",
                     Readonly<{
                       readonly path: readonly ["version", "value"];
-                      readonly received: undefined;
+                      readonly received: Value;
                     }>
-                  >)
-            | ("description" extends keyof Definition
-                ? [Exclude<Definition["description"], undefined>] extends [
-                    never,
-                  ]
-                  ? never
-                  : [Exclude<Definition["description"], undefined>] extends [
-                        string,
-                      ]
-                    ? Exclude<
-                        Definition["description"],
-                        undefined
-                      > extends infer Literal extends string
-                      ? Literal extends unknown
-                        ? IsInvalidSingleLineLiteral<Literal> extends true
-                          ? ContractTypeError<
-                              "invalidCapabilityDescription",
-                              Readonly<{
-                                readonly capability: "version";
-                                readonly path: readonly [
-                                  "version",
-                                  "description",
-                                ];
-                                readonly received: Literal;
-                              }>
-                            >
-                          : never
+                  >
+              : ContractTypeError<
+                  "invalidVersionValue",
+                  Readonly<{
+                    readonly path: readonly ["version", "value"];
+                    readonly received: undefined;
+                  }>
+                >)
+          | ("description" extends keyof Definition
+              ? [Exclude<Definition["description"], undefined>] extends [never]
+                ? never
+                : [Exclude<Definition["description"], undefined>] extends [
+                      string,
+                    ]
+                  ? Exclude<
+                      Definition["description"],
+                      undefined
+                    > extends infer Literal extends string
+                    ? Literal extends unknown
+                      ? IsInvalidSingleLineLiteral<Literal> extends true
+                        ? ContractTypeError<
+                            "invalidCapabilityDescription",
+                            Readonly<{
+                              readonly capability: "version";
+                              readonly path: readonly [
+                                "version",
+                                "description",
+                              ];
+                              readonly received: Literal;
+                            }>
+                          >
                         : never
                       : never
-                    : ContractTypeError<
-                        "invalidCapabilityDescription",
-                        Readonly<{
-                          readonly capability: "version";
-                          readonly path: readonly ["version", "description"];
-                          readonly received: Exclude<
-                            Definition["description"],
-                            undefined
-                          >;
-                        }>
-                      >
-                : never)
-            | ("shortAlias" extends keyof Definition
-                ? [Exclude<Definition["shortAlias"], undefined>] extends [never]
+                    : never
+                  : ContractTypeError<
+                      "invalidCapabilityDescription",
+                      Readonly<{
+                        readonly capability: "version";
+                        readonly path: readonly ["version", "description"];
+                        readonly received: Exclude<
+                          Definition["description"],
+                          undefined
+                        >;
+                      }>
+                    >
+              : never)
+          | ("shortAlias" extends keyof Definition
+              ? [Exclude<Definition["shortAlias"], undefined>] extends [never]
+                ? never
+                : [Exclude<Definition["shortAlias"], undefined>] extends ["-V"]
                   ? never
-                  : [Exclude<Definition["shortAlias"], undefined>] extends [
-                        "-V",
-                      ]
-                    ? never
-                    : ContractTypeError<
-                        "invalidCapabilityShortAlias",
-                        Readonly<{
-                          readonly capability: "version";
-                          readonly expected: "-V";
-                          readonly received: Exclude<
-                            Definition["shortAlias"],
-                            undefined
-                          >;
-                        }>
-                      >
-                : never)
+                  : ContractTypeError<
+                      "invalidCapabilityShortAlias",
+                      Readonly<{
+                        readonly capability: "version";
+                        readonly expected: "-V";
+                        readonly received: Exclude<
+                          Definition["shortAlias"],
+                          undefined
+                        >;
+                      }>
+                    >
+              : never)
         : ContractTypeError<
             "invalidCapability",
             Readonly<{ readonly capability: "version" }>
@@ -4564,31 +4551,30 @@ type SchemaCapabilityIssues<Definition> =
     ? never
     : Definition extends unknown
       ? IsPlainObjectForTypeCheck<Definition> extends true
-        ?
-            | CapabilityUnknownPropertyIssues<
-                Definition,
-                "schema",
-                (typeof definitionPropertyKeys.capability.schema)[number]
-              >
-            | (Definition extends Readonly<{ readonly description: infer Desc }>
-                ? [Desc] extends [TextLine]
-                  ? never
-                  : ContractTypeError<
-                      "invalidCapabilityDescription",
-                      Readonly<{
-                        readonly capability: "schema";
-                        readonly path: readonly ["schema", "description"];
-                        readonly received: Desc;
-                      }>
-                    >
+        ? | CapabilityUnknownPropertyIssues<
+              Definition,
+              "schema",
+              (typeof definitionPropertyKeys.capability.schema)[number]
+            >
+          | (Definition extends Readonly<{ readonly description: infer Desc }>
+              ? [Desc] extends [TextLine]
+                ? never
                 : ContractTypeError<
                     "invalidCapabilityDescription",
                     Readonly<{
                       readonly capability: "schema";
                       readonly path: readonly ["schema", "description"];
-                      readonly received: undefined;
+                      readonly received: Desc;
                     }>
-                  >)
+                  >
+              : ContractTypeError<
+                  "invalidCapabilityDescription",
+                  Readonly<{
+                    readonly capability: "schema";
+                    readonly path: readonly ["schema", "description"];
+                    readonly received: undefined;
+                  }>
+                >)
         : ContractTypeError<
             "invalidCapability",
             Readonly<{ readonly capability: "schema" }>

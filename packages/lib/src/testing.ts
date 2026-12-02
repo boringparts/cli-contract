@@ -103,7 +103,6 @@ export function defineCommandScenarios<
   scenarios: Scenarios &
     ScenarioMapContract<CliCommandScenarioMap<NoInfer<Contract>>, Scenarios>,
 ): Scenarios {
-  void cliContract;
   return scenarios;
 }
 
@@ -122,7 +121,6 @@ export function defineFailureScenarios<
       Scenarios
     >,
 ): Scenarios {
-  void cliContract;
   return scenarios;
 }
 

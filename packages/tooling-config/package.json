@@ -12,15 +12,15 @@
   "scripts": {
     "format:check": "oxfmt --list-different .",
     "format:write": "oxfmt --write .",
-    "lint": "oxlint --quiet --format=unix --ignore-pattern node_modules .",
-    "lint:fix": "oxlint --format=unix . --fix",
+    "lint": "oxlint --type-aware --disable-nested-config --quiet --format=unix .",
+    "lint:fix": "oxlint --type-aware --disable-nested-config --format=unix . --fix",
     "typecheck": "tsc -p tsconfig.json --noEmit --pretty false"
   },
   "devDependencies": {
     "@types/node": "catalog:",
     "oxfmt": "catalog:",
     "oxlint": "catalog:",
-    "oxlint-tsgolint": "catalog:",
+    "tsrs": "catalog:",
     "typescript-7": "catalog:"
   }
 }

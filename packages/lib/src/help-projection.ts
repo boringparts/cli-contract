@@ -173,9 +173,8 @@ type RemainingCapabilityOptions<Shape, Definition> =
 export type CapabilityParameter<Definition, ContextualShape, Issues> = [
   Issues,
 ] extends [never]
-  ?
-      | (Definition & ContextualShape)
-      | (undefined extends Definition ? undefined : never)
+  ? | (Definition & ContextualShape)
+    | (undefined extends Definition ? undefined : never)
   : [Exclude<Definition, undefined>] extends [never]
     ? Issues
     : false extends IsPlainObjectForTypeCheck<Exclude<Definition, undefined>>
