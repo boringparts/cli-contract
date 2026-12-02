@@ -1,5 +1,6 @@
 import { defineConfig } from "@boringparts/verule";
 
+import { invocationContractIdentity } from "./rules/invocation-contract-identity.ts";
 import { packageFsBoundary } from "./rules/package-fs-boundary.ts";
 
 export default defineConfig({
@@ -9,5 +10,5 @@ export default defineConfig({
     "packages/lib/tsconfig.json",
     "packages/example/tsconfig.json",
   ],
-  rules: [packageFsBoundary],
+  rules: [packageFsBoundary, invocationContractIdentity],
 });

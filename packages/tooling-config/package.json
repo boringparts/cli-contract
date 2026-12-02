@@ -23,6 +23,7 @@
     "oxfmt": "catalog:",
     "oxlint": "catalog:",
     "tsrs": "catalog:",
+    "tssae": "0.2.3",
     "typescript-7": "catalog:"
   }
 }

@@ -69,6 +69,7 @@ void test("an invocation mismatched with the contract is rejected with a closed 
   const writes: string[] = [];
 
   await assert.rejects(
+    // verule-ignore-next-code-line invocation-contract-identity -- Verify that runtime ownership checks reject another contract before handlers or writes run.
     executeCli(second, {
       invocation,
       dependencies: undefined,
