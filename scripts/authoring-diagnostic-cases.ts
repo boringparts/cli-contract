@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-import { API, SignatureKind, SymbolFlags } from "typescript-7/unstable/sync";
+import type * as TypeScript7 from "typescript-7/unstable/sync";
 
 const resolutions = ["nodenext", "bundler"] as const;
 
@@ -579,6 +581,13 @@ const authoringDiagnosticCases: readonly AuthoringDiagnosticCase[] = [
       required: [
         'command: "missingRawField"',
         'command: "missingUnionRawField"',
+        'command: "emptyTable"',
+        'command: "partialTable"',
+        'command: "unexpectedField"',
+        'command: "mixedFields"',
+        'command: "emptyUnionTable"',
+        'missingFields: "name";',
+        'unexpectedFields: "extra";',
         'location: "input"',
         'missingFields: "count";',
       ],
@@ -589,14 +598,14 @@ const authoringDiagnosticCases: readonly AuthoringDiagnosticCase[] = [
       codes: [
         {
           code: "schemaFieldSetMismatch",
-          cliMultiplicity: 2,
+          cliMultiplicity: 7,
           languageServiceRequired: true,
         },
       ],
     },
     cli: {
       kind: "fieldSet",
-      expectedDiagnostics: 2,
+      expectedDiagnostics: 7,
       required: [],
       forbidden: [
         "No overload matches this call",
@@ -605,7 +614,7 @@ const authoringDiagnosticCases: readonly AuthoringDiagnosticCase[] = [
       ],
     },
     languageService: {
-      count: 2,
+      count: 7,
       required: [],
     },
   },
@@ -1303,13 +1312,6 @@ async function verifyAuthoringDiagnostic(
   }
 }
 
-interface LanguageServiceDiagnosticCase {
-  readonly fixture: string;
-  readonly count: number;
-  readonly required: readonly string[];
-  readonly requiredAny?: readonly string[];
-}
-
 interface AuthoringLanguageServiceCase {
   readonly fixture: string;
   readonly marker: string;
@@ -1393,7 +1395,8 @@ const capabilityCompletionCases: readonly CapabilityCompletionCase[] = [
   },
 ];
 
-function verifyAuthoringLanguageService(
+function verifyTypeScript7LanguageService(
+  ts: typeof TypeScript7,
   project: string,
   resolution: (typeof resolutions)[number],
   fixtures: Readonly<Record<string, string>>,
@@ -1605,29 +1608,32 @@ function verifyAuthoringLanguageService(
     },
   ];
 
-  const cases: readonly LanguageServiceDiagnosticCase[] =
-    authoringDiagnosticCases.flatMap((diagnostic) => {
-      const expectation = diagnostic.languageService;
-      if (expectation === undefined) return [];
-      const requiredAny =
-        diagnostic.common.requiredAny ?? expectation.requiredAny;
-      return [
-        {
-          fixture:
-            diagnostic.derivation.kind === "copy"
-              ? diagnostic.fixture
-              : diagnostic.derivation.fixture,
-          count: expectation.count,
-          required: [
-            ...commonEvidence(diagnostic, "languageService"),
-            ...expectation.required,
-          ],
-          ...(requiredAny === undefined ? {} : { requiredAny }),
-        },
-      ];
-    });
-  const api = new API({ cwd: project });
+  const api = new ts.API({ cwd: project });
   try {
+    verifyLanguageServiceDiagnostics(
+      project,
+      resolution,
+      "7.0.2",
+      (_project, config, file) => {
+        const snapshot = api.updateSnapshot({ openProject: config });
+        try {
+          const target = snapshot.getProject(config);
+          if (!target) throw new Error(`Cannot load project: ${config}`);
+          return target.program
+            .getSemanticDiagnostics(file)
+            .map((diagnostic) =>
+              [
+                diagnostic.text,
+                ...(diagnostic.messageChain ?? []).map((child) => child.text),
+              ].join("\n"),
+            );
+        } finally {
+          snapshot.dispose();
+        }
+      },
+    );
+    if (resolution !== "nodenext") return;
+    const { SignatureKind, SymbolFlags } = ts;
     for (const authoringCase of authoringCases) {
       const source = fixtures[authoringCase.fixture];
       if (source === undefined)
@@ -1741,39 +1747,6 @@ function verifyAuthoringLanguageService(
         snapshot.dispose();
       }
     }
-    for (const { fixture, count, required, requiredAny } of cases) {
-      const config = resolve(
-        project,
-        `tsconfig.${resolution}.${fixture.replace(".ts", "")}.json`,
-      );
-      const snapshot = api.updateSnapshot({ openProject: config });
-      try {
-        const target = snapshot.getProject(config);
-        if (target === undefined)
-          throw new Error(`Cannot load project: ${config}`);
-        const diagnostics = target.program.getSemanticDiagnostics(
-          resolve(project, fixture),
-        );
-        const firstLevel = diagnostics.flatMap((diagnostic) => [
-          diagnostic.text,
-          ...(diagnostic.messageChain ?? []).map((message) => message.text),
-        ]);
-        const visible = firstLevel.join("\n");
-        if (
-          diagnostics.length !== count ||
-          firstLevel.length < count ||
-          required.some((fragment) => !visible.includes(fragment)) ||
-          (requiredAny !== undefined &&
-            !requiredAny.some((fragment) => visible.includes(fragment)))
-        ) {
-          throw new Error(
-            `Language service first-level diagnostic is incomplete for ${fixture}\n${visible}`,
-          );
-        }
-      } finally {
-        snapshot.dispose();
-      }
-    }
     const completionConfig = resolve(
       project,
       diagnosticTsconfigName(resolution, capabilityCompletionsFixture),
@@ -1846,6 +1819,90 @@ function verifyAuthoringLanguageService(
   } finally {
     api.close();
   }
+}
+
+type FirstLevelDiagnostics = (
+  project: string,
+  config: string,
+  file: string,
+) => readonly string[];
+
+function verifyLanguageServiceDiagnostics(
+  project: string,
+  resolution: Resolution,
+  compilerVersion: CompilerVersion,
+  firstLevelDiagnostics: FirstLevelDiagnostics,
+): void {
+  for (const diagnostic of authoringDiagnosticCases) {
+    const expectation = diagnostic.languageService;
+    if (!expectation) continue;
+    const fixture =
+      diagnostic.derivation.kind === "copy"
+        ? diagnostic.fixture
+        : diagnostic.derivation.fixture;
+    const config = resolve(
+      project,
+      diagnosticTsconfigName(resolution, fixture),
+    );
+    const messages = firstLevelDiagnostics(
+      project,
+      config,
+      resolve(project, fixture),
+    );
+    const visible = messages.join("\n");
+    const required = [
+      ...commonEvidence(diagnostic, "languageService"),
+      ...expectation.required,
+    ];
+    const requiredAny =
+      diagnostic.common.requiredAny ?? expectation.requiredAny;
+    if (
+      messages.length !== expectation.count ||
+      required.some((fragment) => !visible.includes(fragment)) ||
+      (requiredAny &&
+        !requiredAny.some((fragment) => visible.includes(fragment)))
+    ) {
+      throw new Error(
+        `TypeScript ${compilerVersion} ${resolution} language service first-level diagnostic is incomplete for ${fixture}\n${visible}`,
+      );
+    }
+  }
+}
+
+async function verifyAuthoringLanguageService(
+  project: string,
+  resolution: Resolution,
+  compilerVersion: CompilerVersion,
+  fixtures: Readonly<Record<string, string>>,
+): Promise<void> {
+  if (compilerVersion === "6.0.3") {
+    const fixture = "typescript6-language-service.ts";
+    const adapter = resolve(project, fixture);
+    await copyFile(
+      new URL(
+        `./fixtures/typescript-consumer-matrix/${fixture}`,
+        import.meta.url,
+      ),
+      adapter,
+    );
+    await compileFixture(project, resolution, fixture);
+    const {
+      firstLevelDiagnostics,
+    }: { firstLevelDiagnostics: FirstLevelDiagnostics } = await import(
+      pathToFileURL(adapter).href
+    );
+    verifyLanguageServiceDiagnostics(
+      project,
+      resolution,
+      compilerVersion,
+      firstLevelDiagnostics,
+    );
+    return;
+  }
+
+  const consumerRequire = createRequire(resolve(project, "package.json"));
+  const ts: typeof TypeScript7 = consumerRequire("typescript/unstable/sync");
+  verifyTypeScript7LanguageService(ts, project, resolution, fixtures);
 }
 
 async function verifyMissingStreamDiagnostic(
@@ -2204,9 +2261,12 @@ export async function verifyAuthoringDiagnosticCases(
   for (const diagnostic of authoringDiagnosticCases) {
     await verifySingleAuthoringDiagnosticCase(project, resolution, diagnostic);
   }
-  if (compilerVersion === "7.0.2" && resolution === "nodenext") {
-    verifyAuthoringLanguageService(project, resolution, fixtures);
-  }
+  await verifyAuthoringLanguageService(
+    project,
+    resolution,
+    compilerVersion,
+    fixtures,
+  );
 }
 
 async function writeFixtures(

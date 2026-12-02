@@ -1988,6 +1988,7 @@ function verifyTypeErrors() {
     };
   }
 
+  // @ts-expect-error Field keys must exactly match the contract schema Input properties.
   defineCli()({
     root: "mismatch",
     help: englishHelpCapability(),
@@ -1998,7 +1999,6 @@ function verifyTypeErrors() {
         kind: "rootCommand",
         name: "mismatch",
         description: "Error field",
-        // @ts-expect-error Field keys must exactly match the contract schema Input properties.
         fields: {
           other: {
             kind: "valueOption",

@@ -1873,22 +1873,6 @@ type IncompatibleRawInputKeys<Fields extends FieldDefinitions, Input> = {
     : Field;
 }[keyof Fields & InputStringKeys<Input>];
 
-type RawFieldInputContract<
-  Command extends string,
-  Fields extends FieldDefinitions,
-  InputSchema extends ContractSchema,
-> =
-  IncompatibleRawInputKeys<
-    Fields,
-    ContractSchemaInput<InputSchema>
-  > extends never
-    ? unknown
-    : IncompatibleRawInputIssues<
-        Command,
-        Fields,
-        ContractSchemaInput<InputSchema>
-      >;
-
 type InvalidVariantNames<Variants> = {
   [Variant in keyof Variants & string]: IsLowerCamelCase<Variant> extends true
     ? never
@@ -2100,10 +2084,6 @@ type KnownInputKeys<Input> = string extends keyof Input
   ? never
   : Extract<keyof Input, string>;
 
-type EffectiveFieldSetMismatch<Fields, Input> =
-  | Exclude<Extract<keyof Fields, string>, KnownInputKeys<Input>>
-  | Exclude<KnownInputKeys<Input>, Extract<keyof Fields, string>>;
-
 type IncompatibleRawInputIssues<
   Command extends string,
   Fields extends FieldDefinitions,
@@ -2121,40 +2101,36 @@ type IncompatibleRawInputIssues<
   >;
 }[IncompatibleRawInputKeys<Fields, Input>];
 
+type FieldInputIssues<
+  Command extends string,
+  Fields extends FieldDefinitions,
+  Input,
+  AvailableKeys extends string,
+  Missing = Exclude<KnownInputKeys<Input>, keyof Fields>,
+  Unexpected = Exclude<Extract<keyof Fields, string>, AvailableKeys>,
+> = [Missing | Unexpected] extends [never]
+  ? IncompatibleRawInputIssues<Command, Fields, Input>
+  : ContractTypeError<
+      "schemaFieldSetMismatch",
+      Readonly<{
+        readonly command: Command;
+        readonly location: "input";
+        readonly missingFields: Missing;
+        readonly unexpectedFields: Unexpected;
+      }>
+    >;
+
 type HierarchyInputIssues<Commands> = {
   [Command in keyof Commands & string]: Commands[Command] extends Readonly<{
     readonly kind: "command";
     readonly input: infer InputSchema extends ContractSchema;
   }>
-    ? EffectiveFieldSetMismatch<
+    ? FieldInputIssues<
+        Command,
         HierarchyCommandFields<Commands[Command]>,
-        ContractSchemaInput<InputSchema>
-      > extends never
-      ? IncompatibleRawInputKeys<
-          HierarchyCommandFields<Commands[Command]>,
-          ContractSchemaInput<InputSchema>
-        > extends never
-        ? never
-        : IncompatibleRawInputIssues<
-            Command,
-            HierarchyCommandFields<Commands[Command]>,
-            ContractSchemaInput<InputSchema>
-          >
-      : ContractTypeError<
-          "schemaFieldSetMismatch",
-          Readonly<{
-            readonly command: Command;
-            readonly location: "input";
-            readonly missingFields: Exclude<
-              KnownInputKeys<ContractSchemaInput<InputSchema>>,
-              keyof HierarchyCommandFields<Commands[Command]>
-            >;
-            readonly unexpectedFields: Exclude<
-              keyof HierarchyCommandFields<Commands[Command]> & string,
-              KnownInputKeys<ContractSchemaInput<InputSchema>>
-            >;
-          }>
-        >
+        ContractSchemaInput<InputSchema>,
+        KnownInputKeys<ContractSchemaInput<InputSchema>>
+      >
     : never;
 }[keyof Commands & string];
 
@@ -3954,6 +3930,36 @@ type DistributedInputStringKeys<Input> = Input extends unknown
   ? Extract<keyof Input, string>
   : never;
 
+// A declaration may use keys available on one union branch. An erased object
+// schema (object, {}, or unknown) leaves the concrete property names to runtime.
+type DeclaredInputKeys<Input> = Input extends unknown
+  ? keyof Input extends never
+    ? object extends Input
+      ? string
+      : never
+    : Extract<keyof Input, string>
+  : never;
+
+type MissingDeclaredInputFields<Fields, Input> = keyof Fields extends never
+  ? EmptyRawObject extends Input
+    ? KnownInputKeys<Input>
+    : DistributedInputStringKeys<Input>
+  : Exclude<KnownInputKeys<Input>, keyof Fields>;
+
+type RawFieldInputContract<
+  Command extends string,
+  Fields extends FieldDefinitions,
+  InputSchema extends ContractSchema,
+  Input = ContractSchemaInput<InputSchema>,
+  Issues = FieldInputIssues<
+    Command,
+    Fields,
+    Input,
+    DeclaredInputKeys<Input>,
+    MissingDeclaredInputFields<Fields, Input>
+  >,
+> = [Issues] extends [never] ? unknown : Issues;
+
 // Keep the branded error inline so editors show the missing keys at the call site.
 type RootFallbackRawFieldInputContract<
   Command extends string,
@@ -4123,7 +4129,9 @@ type ExecutableNodeOutputsContract<
       }>
       ? Readonly<{
           readonly fields: CheckedFieldDefinitions<Fields, Command> &
-            FieldDefinitionsForInput<ContractSchemaInput<InputSchema>> &
+            Partial<
+              FieldDefinitionsForInput<ContractSchemaInput<InputSchema>>
+            > &
             FieldIdentityContract<Command, Fields>;
         }> &
           (CheckRaw extends true
