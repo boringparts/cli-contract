@@ -16,12 +16,15 @@ minimumReleaseAge: 1440
 minimumReleaseAgeStrict: true
 
 minimumReleaseAgeExclude:
-  - "@ykdz/template"
+  - "@boringparts/*"
+  - tssae
+  - "@tssae/*"
 
 allowBuilds:
   esbuild: true
 
 catalog:
+  "@boringparts/verule": 0.2.1
   "@changesets/cli": 3.1.0
   "@types/node": ^26.0.0
   "oxfmt": ^0.81.0
