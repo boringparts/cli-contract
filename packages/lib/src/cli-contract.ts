@@ -4826,7 +4826,17 @@ function captureResultTable(table: unknown): unknown {
 function captureExecutionDeclaration(
   declaration: unknown,
   delivery: OutputDelivery,
+  issues: OutputAuthoringIssue[],
 ): unknown {
+  collectUnknownOwnProperties(
+    declaration,
+    [],
+    delivery === "atomic"
+      ? ["success", "failures", "handler"]
+      : ["records", "failures", "handler"],
+    issues,
+  );
+  if (issues.length > 0) return undefined;
   if (!isPlainRecord(declaration)) return declaration;
   const captured: Record<string, unknown> = { ...declaration };
   if (Object.hasOwn(captured, "failures")) {
@@ -4854,7 +4864,23 @@ function captureExecutionDeclaration(
  * the expansion have to work from the same material, and a presentation that
  * fails the checks must not be expanded.
  */
-function capturePresentation(presentation: unknown): unknown {
+function capturePresentation(
+  presentation: unknown,
+  delivery: OutputDelivery,
+  format: OutputFormat,
+  issues: OutputAuthoringIssue[],
+): unknown {
+  collectUnknownOwnProperties(
+    presentation,
+    [],
+    format === "structured"
+      ? ["description"]
+      : delivery === "atomic"
+        ? ["description", "success", "failures"]
+        : ["description", "records", "failures", "terminal"],
+    issues,
+  );
+  if (issues.length > 0) return undefined;
   if (!isPlainRecord(presentation)) return presentation;
   const source = presentation;
   const reads = new Map<string, unknown>();
@@ -4954,39 +4980,22 @@ function invokeOutputCallback(
     declaration: unknown,
     delivery: OutputDelivery,
   ): RuntimeExecution => {
-    // Validate the declaration's own keys once, before reading any value: a key
-    // added or removed after atomic() must not change a later derivation, and
-    // an unknown getter must not be evaluated by the snapshot spread.
     const declarationIssues: OutputAuthoringIssue[] = [];
-    collectUnknownOwnProperties(
+    const captured = captureExecutionDeclaration(
       declaration,
-      [],
-      delivery === "atomic"
-        ? ["success", "failures", "handler"]
-        : ["records", "failures", "handler"],
+      delivery,
       declarationIssues,
     );
-    const captured =
-      declarationIssues.length === 0
-        ? captureExecutionDeclaration(declaration, delivery)
-        : undefined;
     const issueMode = (presentation: unknown, format: OutputFormat) => {
-      // Copy the fixed declaration issues, then check the options' own keys
-      // before capturing their values. Paths stay relative to the mode name.
-      const authoringIssues: OutputAuthoringIssue[] = [...declarationIssues];
-      collectUnknownOwnProperties(
+      const authoringIssues = [...declarationIssues];
+      const material = capturePresentation(
         presentation,
-        [],
-        format === "structured"
-          ? ["description"]
-          : delivery === "atomic"
-            ? ["description", "success", "failures"]
-            : ["description", "records", "failures", "terminal"],
+        delivery,
+        format,
         authoringIssues,
       );
       let mode: object = Object.freeze({});
       if (authoringIssues.length === 0) {
-        const material = capturePresentation(presentation);
         collectOutputAuthoringProperties(
           { declaration: captured, presentation: material, delivery, format },
           authoringIssues,
@@ -5013,8 +5022,21 @@ function invokeOutputCallback(
     atomic: (declaration) => createExecution(declaration, "atomic"),
     stream: (declaration) => createExecution(declaration, "stream"),
   });
-  const record = isPlainRecord(declared) ? declared : {};
   const authoringIssues: OutputAuthoringIssue[] = [];
+  const table = captureOutputModes(declared, command, authoringIssues);
+  outputModes.add(table);
+  outputModeMetadata.set(table, { command, input, binding, authoringIssues });
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- compileOutputModes validates dynamic entries and emits definition issues.
+  return table as unknown as RuntimeOutputModesDefinition;
+}
+
+/** Capture known fields even after a key error so each mode can report its own issues. */
+function captureOutputModes(
+  declared: unknown,
+  command: string,
+  authoringIssues: OutputAuthoringIssue[],
+): object {
+  const record = isPlainRecord(declared) ? declared : {};
   collectUnknownOwnProperties(
     record,
     ["commands", command, "outputs"],
@@ -5027,7 +5049,7 @@ function invokeOutputCallback(
   const modes = isPlainRecord(declaredModes) ? declaredModes : {};
   const modeNames = Object.keys(modes);
   const hasDefault = Object.hasOwn(record, "default");
-  const table = Object.freeze({
+  return Object.freeze({
     ...(hasDefault
       ? { default: Reflect.get(record, "default") }
       : modeNames.length === 1
@@ -5035,10 +5057,6 @@ function invokeOutputCallback(
         : {}),
     modes: Object.freeze({ ...modes }),
   });
-  outputModes.add(table);
-  outputModeMetadata.set(table, { command, input, binding, authoringIssues });
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- compileOutputModes validates dynamic entries and emits definition issues.
-  return table as unknown as RuntimeOutputModesDefinition;
 }
 
 type RuntimeExecutableAuthoring = Omit<

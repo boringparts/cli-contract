@@ -16,6 +16,7 @@ const cli = {
   root: "probe",
   help: helpCapability({
     wording: {
+      commandPlaceholder: "command",
       outputModePlaceholder: "mode",
       choicesAndDefault: "{usage} (choices: {choices}) (default: {value})",
       list: "{left}, {right}",
@@ -85,30 +86,30 @@ void test("accepts an own presenter for a variant named constructor", () => {
   assert.equal(contract.manifest.root, "probe");
 });
 
-void test("rejects an extra key on the callback return table", () => {
+void test("reads the known output fields once and reports both an extra property and an invalid mode", () => {
+  const reads: string[] = [];
+  const outputs = () =>
+    Object.defineProperty(
+      {
+        get modes() {
+          reads.push("modes");
+          return { only: {} };
+        },
+        get default() {
+          reads.push("default");
+          return "only";
+        },
+      },
+      "unexpected",
+      {
+        get: () => assert.fail("The unknown output property must not be read"),
+      },
+    );
   assert.throws(
     () =>
-      defineCli()({
-        ...cli,
-        commands: {
-          probe: {
-            ...probe,
-            outputs: ({ atomic }) => {
-              const table = {
-                modes: {
-                  only: atomic({
-                    success: { kind: "completion" },
-                    failures: {},
-                    handler: ({ outcome }) => outcome.completion(),
-                  }).structured({ description: "Result" }),
-                },
-              };
-              Reflect.set(table, "unexpected", true);
-              return table;
-            },
-          },
-        },
-      }),
+      Reflect.apply(defineCli(), undefined, [
+        { ...cli, commands: { probe: { ...probe, outputs } } },
+      ]),
     (error: unknown) => {
       assert.ok(error instanceof ContractDefinitionError);
       assert.deepEqual(error.issues, [
@@ -116,10 +117,17 @@ void test("rejects an extra key on the callback return table", () => {
           code: "unknownDefinitionProperty",
           path: ["commands", "probe", "outputs", "unexpected"],
         },
+        {
+          code: "invalidOutputMode",
+          command: "probe",
+          mode: "only",
+          reason: "invalidSuccess",
+        },
       ]);
       return true;
     },
   );
+  assert.deepEqual(reads, ["modes", "default"]);
 });
 
 void test("rejects an inherited constructor presenter", () => {
@@ -968,136 +976,86 @@ void test("rejects extra own presenter keys without reading unknown getters", ()
   }
 });
 
-void test("rejects extra own keys on the outer authoring records without reading unknown getters", () => {
-  const extra = Symbol("unexpected");
-  const cases: ReadonlyArray<
-    Readonly<{ key: string; define: (record: object) => void }>
-  > = [
-    {
-      key: "unexpected",
-      define: (record) =>
-        Object.defineProperty(record, "unexpected", {
-          value: true,
-          enumerable: false,
-        }),
-    },
-    {
-      key: String(extra),
-      define: (record) =>
-        Object.defineProperty(record, extra, { value: true, enumerable: true }),
-    },
-    {
-      key: "unexpected",
-      define: (record) =>
-        Object.defineProperty(record, "unexpected", {
+for (const entry of ["direct", "define.command"]) {
+  for (const target of ["execution", "presentation", "outputs"]) {
+    void test(`${entry} checks extra own keys on the original ${target} without reading their getters`, () => {
+      for (const key of ["unexpected", Symbol("unexpected")]) {
+        const extra = {
+          enumerable: typeof key === "symbol",
           get: () =>
             assert.fail("The unknown authoring property must not be read"),
-          enumerable: false,
-        }),
-    },
-  ];
-  const expectUnknown =
-    (path: readonly string[]) =>
-    (error: unknown): boolean => {
-      assert.ok(error instanceof ContractDefinitionError);
-      assert.deepEqual(error.issues, [
-        { code: "unknownDefinitionProperty", path },
-      ]);
-      return true;
-    };
-  const modePath = ["commands", "probe", "outputs", "modes", "only"];
-  for (const { key, define } of cases) {
-    assert.throws(
-      () =>
-        defineCli()({
-          ...cli,
-          commands: {
-            probe: {
-              ...probe,
-              outputs: ({ atomic }) => {
-                const declaration: AtomicExecutionDefinition<
-                  "probe",
-                  undefined,
-                  typeof input,
-                  { kind: "completion" },
-                  {}
-                > = {
-                  success: { kind: "completion" },
-                  failures: {},
-                  handler: ({ outcome }) => outcome.completion(),
-                };
-                define(declaration);
-                return {
-                  modes: {
-                    only: atomic(declaration).text({
-                      description: "Only",
-                      success: () => text.silent,
-                      failures: {},
-                    }),
+        };
+        const outputs = ({
+          atomic,
+        }: OutputExecutionFactory<"probe", undefined, typeof input>) => {
+          const declaration: AtomicExecutionDefinition<
+            "probe",
+            undefined,
+            typeof input,
+            { kind: "completion" },
+            {}
+          > = {
+            success: { kind: "completion" },
+            failures: {},
+            handler: ({ outcome }) => outcome.completion(),
+          };
+          if (target === "execution")
+            Object.defineProperty(declaration, key, extra);
+          const presentation = {
+            description: "Only",
+            success: () => text.silent,
+            failures: {},
+          };
+          if (target === "presentation")
+            Object.defineProperty(presentation, key, extra);
+          const table = {
+            modes: { only: atomic(declaration).text(presentation) },
+          };
+          if (target === "outputs") Object.defineProperty(table, key, extra);
+          return table;
+        };
+        assert.throws(
+          () => {
+            const define = defineCli();
+            if (entry === "direct") {
+              define({ ...cli, commands: { probe: { ...probe, outputs } } });
+            } else {
+              define({
+                ...cli,
+                root: "root",
+                commands: {
+                  root: {
+                    kind: "rootGroup",
+                    name: "root",
+                    description: "Probe commands",
                   },
-                };
-              },
-            },
+                  ...define.command("probe")({
+                    ...probe,
+                    kind: "command",
+                    parent: "root",
+                    outputs,
+                  }),
+                },
+              });
+            }
           },
-        }),
-      expectUnknown([...modePath, key]),
-    );
-    assert.throws(
-      () =>
-        defineCli()({
-          ...cli,
-          commands: {
-            probe: {
-              ...probe,
-              outputs: ({ atomic }) => {
-                const options = {
-                  description: "Only",
-                  success: () => text.silent,
-                  failures: {},
-                };
-                define(options);
-                return {
-                  modes: {
-                    only: atomic({
-                      success: { kind: "completion" },
-                      failures: {},
-                      handler: ({ outcome }) => outcome.completion(),
-                    }).text(options),
-                  },
-                };
+          (error: unknown) => {
+            assert.ok(error instanceof ContractDefinitionError);
+            const path = ["commands", "probe", "outputs"];
+            if (target !== "outputs") path.push("modes", "only");
+            assert.deepEqual(error.issues, [
+              {
+                code: "unknownDefinitionProperty",
+                path: [...path, String(key)],
               },
-            },
+            ]);
+            return true;
           },
-        }),
-      expectUnknown([...modePath, key]),
-    );
-    assert.throws(
-      () =>
-        defineCli()({
-          ...cli,
-          commands: {
-            probe: {
-              ...probe,
-              outputs: ({ atomic }) => {
-                const table = {
-                  modes: {
-                    only: atomic({
-                      success: { kind: "completion" },
-                      failures: {},
-                      handler: ({ outcome }) => outcome.completion(),
-                    }).structured({ description: "Only" }),
-                  },
-                };
-                define(table);
-                return table;
-              },
-            },
-          },
-        }),
-      expectUnknown(["commands", "probe", "outputs", key]),
-    );
+        );
+      }
+    });
   }
-});
+}
 
 void test("validates execution declaration keys once at capture time", () => {
   type CompletionDeclaration = AtomicExecutionDefinition<
