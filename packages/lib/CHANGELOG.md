@@ -1,5 +1,17 @@
 # @boringparts/cli-contract
 
+## 0.7.2
+
+### Patch Changes
+
+- Report unknown own properties in execution declarations, presenter options, and records returned by `outputs`, including symbol keys and non-enumerable properties. Validation leaves unknown getters untouched and reports invalid output modes alongside unknown properties in the same record.
+
+  Use Node 26.14.0 and pnpm 12.25.1 for workspace development, CI, and releases. Verify the packed CLI on Node 24.0.0 and 26.14.0 and check its declarations with TypeScript 6 and 7. Align Turbo, Oxfmt, Oxlint, and Changesets with scaffold, run type-aware lint with tsrs, and enforce a 24-hour minimum age for dependencies except `@boringparts/*`, `tssae`, and `@tssae/*`.
+
+  Clean each package's `dist` directory before building. After uploading the verified tarball, wait up to 20 minutes for npm to expose the exact version and serve its tarball before creating the GitHub Release.
+
+  Run four Verule rules during light checks. They detect cross-package file access, direct global output or process termination from registered CLI handlers and text presenters, and invocations parsed and executed with different contract instances.
+
 ## 0.7.1
 
 ### Patch Changes
