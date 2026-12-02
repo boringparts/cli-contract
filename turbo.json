@@ -70,6 +70,14 @@
       "outputs": [],
       "tags": ["quality:light"]
     },
+    "//#verule": {
+      "dependsOn": [
+        "@boringparts/cli-contract#build",
+        "@cli-contract/example#build"
+      ],
+      "outputs": [],
+      "tags": ["quality:light"]
+    },
     "//#consumer:types": {
       "cache": false,
       "tags": ["work:release"]
