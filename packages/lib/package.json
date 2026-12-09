@@ -58,7 +58,7 @@
   "devDependencies": {
     "@cli-contract/tooling-config": "workspace:*",
     "@types/node": "~24.0.0",
-    "@valibot/to-json-schema": "^1.7.1",
+    "@valibot/to-json-schema": "^1.8.1",
     "ajv": "^8.20.0",
     "oxfmt": "catalog:",
     "oxlint": "catalog:",
