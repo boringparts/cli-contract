@@ -39,6 +39,12 @@
       "cache": false,
       "tags": ["work:release"]
     },
+    "report:shells": {
+      "inputs": [],
+      "outputs": [],
+      "cache": false,
+      "tags": ["work:on-demand"]
+    },
     "start": {
       "inputs": [],
       "outputs": [],
@@ -62,6 +68,13 @@
       "dependsOn": ["^build"],
       "outputs": [],
       "tags": ["quality:light"]
+    },
+    "test:scripts:heavy": {
+      "dependsOn": ["build"],
+      "inputs": [],
+      "outputs": [],
+      "cache": false,
+      "tags": ["quality:heavy"]
     },
     "typecheck": {
       "dependsOn": ["^build"],

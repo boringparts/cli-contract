@@ -389,7 +389,22 @@ void test("rejects invalid --tarball and --sha256 inputs without packing or dele
   const { hex, sri } = await computeSha256(tarball);
 
   const symlinkTarball = resolve(externalDir, "symlink.tgz");
-  await symlink(tarball, symlinkTarball);
+  let createdFileSymlink = false;
+  try {
+    await symlink(tarball, symlinkTarball);
+    createdFileSymlink = true;
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? error.code
+        : undefined;
+    if (
+      process.platform !== "win32" ||
+      (code !== "EPERM" && code !== "EACCES")
+    ) {
+      throw error;
+    }
+  }
 
   const nonTgzFile = resolve(externalDir, "artifact.zip");
   await writeFile(nonTgzFile, await readFile(tarball));
@@ -409,7 +424,9 @@ void test("rejects invalid --tarball and --sha256 inputs without packing or dele
     readonly pattern: RegExp;
   }[] = [
     { args: ["--tarball", missingTarball], pattern: /ENOENT|exist|regular/i },
-    { args: ["--tarball", symlinkTarball], pattern: /regular tgz/i },
+    ...(createdFileSymlink
+      ? [{ args: ["--tarball", symlinkTarball], pattern: /regular tgz/i }]
+      : []),
     { args: ["--tarball", nonTgzFile], pattern: /regular tgz/i },
     {
       args: ["--tarball", tarball, "--sha256", badHex],
@@ -675,6 +692,35 @@ void test("rejects explicit --pack-dir when plan is empty, artifact is missing, 
   );
   await writeFile(resolve(extraFileDir, "packages/extra.tgz"), "extra", "utf8");
 
+  const validTargetDir = resolve(scratchRoot, "valid-target-dir");
+  await createPackDir(
+    validTargetDir,
+    {
+      version: 1,
+      plan: [
+        [
+          {
+            kind: "publish",
+            name: corePackage,
+            version: defaultVersion,
+            tarball: {
+              path: `packages/${tarballFilename}`,
+              integrity: sri,
+            },
+          },
+        ],
+      ],
+    },
+    builtTarball,
+    tarballFilename,
+  );
+  const symlinkPackDir = resolve(scratchRoot, "symlink-pack-dir");
+  await symlink(
+    validTargetDir,
+    symlinkPackDir,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+
   const tempRoot = resolve(scratchRoot, "temp-root");
   await mkdir(tempRoot, { recursive: true });
 
@@ -682,6 +728,7 @@ void test("rejects explicit --pack-dir when plan is empty, artifact is missing, 
     readonly dir: string;
     readonly pattern: RegExp;
   }[] = [
+    { dir: symlinkPackDir, pattern: /not a regular directory/i },
     { dir: emptyPlanDir, pattern: /no consumable Changesets publish plan/i },
     { dir: missingTarballDir, pattern: /ENOENT|no such file/i },
     { dir: escapeDir, pattern: /escapes the pack-dir/i },
@@ -943,6 +990,7 @@ void test("propagates consumer failures for defective candidate artifacts while 
 function createTarHeaderBlock(options: {
   readonly name: string;
   readonly size: number;
+  readonly sizeText?: string;
   readonly typeflag?: string;
   readonly prefix?: string;
 }): Buffer {
@@ -952,7 +1000,9 @@ function createTarHeaderBlock(options: {
   header.write("0000000\0", 108, 8, "ascii");
   header.write("0000000\0", 116, 8, "ascii");
   header.write(
-    `${options.size.toString(8).padStart(11, "0")}\0`,
+    options.sizeText !== undefined
+      ? `${options.sizeText}\0`
+      : `${options.size.toString(8).padStart(11, "0")}\0`,
     124,
     12,
     "ascii",
@@ -1359,6 +1409,20 @@ void test("parseTarArchive and readTarArchive preserve exact LF/CRLF bytes, supp
       typeflag: "2",
       content: "",
     }),
+    [
+      createTarHeaderBlock({
+        name: "package/dist/bad-octal.js",
+        size: 0,
+        sizeText: "00000000018",
+      }),
+    ],
+    [
+      createTarHeaderBlock({
+        name: "package/dist/bad-size-char.js",
+        size: 0,
+        sizeText: "0000000012x",
+      }),
+    ],
     [
       ...createTarEntryBuffers({ name: "package/package.json", content: "{}" }),
       ...createTarEntryBuffers({ name: "package/package.json", content: "{}" }),

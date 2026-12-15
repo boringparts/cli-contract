@@ -92,8 +92,7 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $pwshDir -Encoding utf8
           Write-Host "Installed PowerShell $installedVersion to $pwshDir and prepended to GITHUB_PATH"
       - name: Report OS, Node.js, and required shell versions
-        run: >-
-          node --conditions=source --input-type=module -e 'import { release } from "node:os"; import { probePlatformRequiredShells } from "./packages/example/scripts/installed-command.ts"; const shells = probePlatformRequiredShells(process.platform, process.env); console.log(JSON.stringify({ platform: process.platform, release: release(), arch: process.arch, node: process.versions.node, execPath: process.execPath, shells }));'
+        run: pnpm --filter @cli-contract/example run report:shells
       - name: Validate artifact inputs
         env:
           INPUT_ARTIFACT_SOURCE: ${{ inputs.artifact-source }}

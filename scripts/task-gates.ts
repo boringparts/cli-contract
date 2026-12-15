@@ -23,12 +23,13 @@ type ScriptRole =
   | "work:lifecycle"
   | "work:on-demand";
 
-type TurboTask = {
+export type TurboTask = {
   readonly name: string;
   readonly fullName: string;
   readonly packageName: string;
   readonly tags: readonly string[];
   readonly executable: boolean;
+  readonly script?: string;
   readonly role?: ScriptRole;
 };
 
@@ -528,9 +529,9 @@ function assignRole(
   return scriptRole;
 }
 
-function readTaskDirectory(
+export function readTaskDirectory(
   cwd: string,
-  entryCommand: string,
+  entryCommand = defaultEntryCommand,
   turboCommand?: TurboCommand,
 ): {
   readonly tasks: readonly TurboTask[];
@@ -615,6 +616,7 @@ function readTaskDirectory(
         packageName: packageItem.name,
         tags,
         executable,
+        ...(isNonEmptyString(script) ? { script } : {}),
       };
       if (publicGateTask(taskWithoutRole)) {
         const expectedCommand = `${entryCommand} ${name}`;

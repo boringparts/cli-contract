@@ -18,6 +18,11 @@ import {
   writeControlledProbePackage,
   type ExpectedHelpExample,
 } from "./shell-round-trip.ts";
+import {
+  prepareCommandSpawn,
+  resolvePnpmCommand,
+  type CommandTuple,
+} from "./verify-consumer.ts";
 
 export type SupportedShell = "sh" | "bash" | "zsh" | "pwsh";
 
@@ -196,36 +201,21 @@ function defaultRunProcess(
   };
 }
 
-function quoteCmdToken(token: string): string {
-  return `"${token.replaceAll('"', '\\"')}"`;
-}
-
 function runHostCommand(
-  command: string,
+  command: CommandTuple,
   args: readonly string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): ProcessRunResult {
-  if (platform === "win32" && /\.(?:cmd|bat)$/iu.test(command)) {
-    const comSpec = env.ComSpec ?? process.env.ComSpec ?? "cmd.exe";
-    const cmdLine = `"${quoteCmdToken(command)} ${args.map(quoteCmdToken).join(" ")}"`;
-    const result = spawnSync(comSpec, ["/d", "/s", "/c", cmdLine], {
-      cwd,
-      env,
-      encoding: "utf8",
-      windowsVerbatimArguments: true,
-    });
-    return {
-      status: result.status,
-      signal: result.signal,
-      stdout: result.stdout ?? "",
-      stderr: result.stderr ?? "",
-      ...(result.error === undefined ? {} : { error: result.error }),
-    };
-  }
-
-  const result = spawnSync(command, args, { cwd, env, encoding: "utf8" });
+  const prepared = prepareCommandSpawn(command, args, { env, platform });
+  const result = spawnSync(prepared.file, [...prepared.args], {
+    cwd,
+    env,
+    encoding: "utf8",
+    shell: prepared.shell,
+    windowsVerbatimArguments: prepared.windowsVerbatimArguments,
+  });
   return {
     status: result.status,
     signal: result.signal,
@@ -233,39 +223,6 @@ function runHostCommand(
     stderr: result.stderr ?? "",
     ...(result.error === undefined ? {} : { error: result.error }),
   };
-}
-
-function resolvePnpmExecutable(
-  env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform,
-): { readonly command: string; readonly prefixArgs: readonly string[] } {
-  const npmExecPath = env.npm_execpath ?? process.env.npm_execpath;
-  if (
-    npmExecPath &&
-    existsSync(npmExecPath) &&
-    /^pnpm(?:\.(?:cjs|mjs|js|exe|cmd|bat))?$/iu.test(
-      (platform === "win32" ? win32 : posix).basename(npmExecPath),
-    )
-  ) {
-    if (/\.(?:cjs|mjs|js)$/iu.test(npmExecPath)) {
-      return { command: process.execPath, prefixArgs: [npmExecPath] };
-    }
-    return { command: npmExecPath, prefixArgs: [] };
-  }
-
-  const pathModule = platform === "win32" ? win32 : posix;
-  const searchDirs = readPathEnvEntries(env, platform, pathModule.delimiter);
-  const names =
-    platform === "win32" ? ["pnpm.exe", "pnpm.cmd", "pnpm"] : ["pnpm"];
-  for (const dir of searchDirs) {
-    for (const name of names) {
-      const candidate = pathModule.join(dir, name);
-      if (existsSync(candidate)) {
-        return { command: candidate, prefixArgs: [] };
-      }
-    }
-  }
-  return { command: "pnpm", prefixArgs: [] };
 }
 
 /**
@@ -305,7 +262,8 @@ function normalizePathForComparison(
 
 /**
  * Builds an isolated subprocess environment with `prependDirs` placed ahead of
- * existing PATH entries, normalizing Windows `Path`/`PATH` casing to one key.
+ * existing PATH entries, normalizing Windows `Path`/`PATH` casing to one key
+ * and stripping `BASH_ENV`/`ENV` shell startup hooks.
  */
 export function buildIsolatedEnv(
   prependDirs: readonly string[],
@@ -324,8 +282,9 @@ export function buildIsolatedEnv(
   let sawPathKey = false;
 
   for (const [key, value] of Object.entries(baseEnv)) {
+    const upperKey = key.toUpperCase();
     const isPathKey =
-      platform === "win32" ? key.toUpperCase() === "PATH" : key === "PATH";
+      platform === "win32" ? upperKey === "PATH" : key === "PATH";
     if (isPathKey) {
       if (!sawPathKey || key === "Path") {
         pathKey = key;
@@ -334,6 +293,13 @@ export function buildIsolatedEnv(
       if (value !== undefined && value.length > 0) {
         existingPathParts.push(value);
       }
+      continue;
+    }
+    const isShellStartupHook =
+      platform === "win32"
+        ? upperKey === "BASH_ENV" || upperKey === "ENV"
+        : key === "BASH_ENV" || key === "ENV";
+    if (isShellStartupHook) {
       continue;
     }
     if (value !== undefined) {
@@ -433,6 +399,25 @@ export function verifyCommandResolution(
 }
 
 /**
+ * Builds a shell-native command path lookup statement whose stdout prints the
+ * resolved executable path for `commandName`.
+ */
+export function commandLookupStatement(
+  shell: SupportedShell,
+  commandName: string,
+): string {
+  if (shell === "pwsh") {
+    const escaped = commandName.replace(
+      /['\u2018\u2019\u201a\u201b]/g,
+      (ch) => `'${ch}`,
+    );
+    return `(Get-Command '${escaped}' -ErrorAction Stop).Source`;
+  }
+  const escaped = commandName.replaceAll("'", "'\\''");
+  return `command -v '${escaped}'`;
+}
+
+/**
  * Returns the executable and arguments used to execute one shell command line.
  */
 export function resolveShellInvocation(
@@ -451,6 +436,12 @@ export function resolveShellInvocation(
         "-Command",
         commandLine,
       ],
+    };
+  }
+  if (shell === "zsh") {
+    return {
+      executable: "zsh",
+      args: ["-d", "-f", "-c", commandLine],
     };
   }
   return {
@@ -652,10 +643,10 @@ function resolveVerifiedTargetNode(
 ): string {
   let targetNodeExecPath = requestedNodeExecPath;
   if (targetNodeExecPath === undefined) {
-    const pnpm = resolvePnpmExecutable(baseEnv, platform);
+    const pnpm = resolvePnpmCommand({ env: baseEnv, platform });
     const located = runHostCommand(
-      pnpm.command,
-      [...pnpm.prefixArgs, "exec", "node", "-p", "process.execPath"],
+      pnpm,
+      ["exec", "node", "-p", "process.execPath"],
       project,
       baseEnv,
       platform,
@@ -676,7 +667,7 @@ function resolveVerifiedTargetNode(
   }
 
   const versionResult = runHostCommand(
-    targetNodeExecPath,
+    [targetNodeExecPath],
     ["-p", "process.versions.node"],
     project,
     baseEnv,
@@ -789,14 +780,14 @@ async function runWithInstalledLauncher<T>(
     const installResult =
       npmTool.npmCliScript !== undefined
         ? runHostCommand(
-            targetNodeExecPath,
+            [targetNodeExecPath],
             [npmTool.npmCliScript, ...npmArgs],
             launcherDir,
             npmEnv,
             platform,
           )
         : runHostCommand(
-            npmTool.npmExecutable,
+            [npmTool.npmExecutable],
             npmArgs,
             launcherDir,
             npmEnv,
@@ -967,16 +958,11 @@ function verifyShellCommandAndNode(
     }
   }
 
-  const commandLookupQuery =
-    launcher.platform === "win32"
-      ? `(Get-Command '${launcher.commandName.replaceAll("'", "''")}' -ErrorAction Stop).Source`
-      : `command -v '${launcher.commandName.replaceAll("'", "'\\''")}'`;
-  const nodeLookupQuery =
-    launcher.platform === "win32"
-      ? "(Get-Command node -ErrorAction Stop).Source; & node -p 'process.versions.node'"
-      : "command -v node && node -p 'process.versions.node'";
-
   for (const required of launcher.requiredShells) {
+    const commandLookupQuery = commandLookupStatement(
+      required.shell,
+      launcher.commandName,
+    );
     const commandLookup = launcher.runInShell(commandLookupQuery, {
       shell: required.shell,
     });
@@ -990,6 +976,11 @@ function verifyShellCommandAndNode(
       platform: launcher.platform,
     });
 
+    const nodeLookupBase = commandLookupStatement(required.shell, "node");
+    const nodeLookupQuery =
+      required.shell === "pwsh"
+        ? `${nodeLookupBase}; & node -p 'process.versions.node'`
+        : `${nodeLookupBase} && node -p 'process.versions.node'`;
     const nodeLookup = launcher.runInShell(nodeLookupQuery, {
       shell: required.shell,
     });
@@ -1328,4 +1319,85 @@ export async function verifyControlledExampleShellRoundTrip(
   } finally {
     await rm(probeDir, { recursive: true, force: true });
   }
+}
+
+export interface PlatformShellReport {
+  readonly platform: NodeJS.Platform;
+  readonly release: string;
+  readonly arch: string;
+  readonly node: string;
+  readonly execPath: string;
+  readonly shells: readonly ProbedShell[];
+}
+
+export interface CollectPlatformShellReportOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly probeOptions?: ProbeShellOptions;
+}
+
+/**
+ * Probes all platform-required native shells and returns structured OS,
+ * Node.js runtime, and shell version metadata for CI diagnostics.
+ */
+export function collectPlatformShellReport(
+  options: CollectPlatformShellReportOptions = {},
+): PlatformShellReport {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const shells = probePlatformRequiredShells(
+    platform,
+    env,
+    options.probeOptions,
+  );
+  return {
+    platform,
+    release: osRelease(),
+    arch: process.arch,
+    node: process.versions.node,
+    execPath: process.execPath,
+    shells,
+  };
+}
+
+/**
+ * CLI entrypoint for `report:shells`, emitting the probed shell report JSON
+ * to stdout or diagnostics to stderr and returning a process exit code.
+ */
+export function runInstalledCommandCli(
+  args: readonly string[] = process.argv.slice(2),
+  io: {
+    readonly stdout?: WritableOutput;
+    readonly stderr?: WritableOutput;
+    readonly platform?: NodeJS.Platform;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly probeOptions?: ProbeShellOptions;
+  } = {},
+): number {
+  const stdout = io.stdout ?? process.stdout;
+  const stderr = io.stderr ?? process.stderr;
+  const normalizedArgs = args[0] === "--" ? args.slice(1) : args;
+  if (normalizedArgs.length !== 1 || normalizedArgs[0] !== "--report-shells") {
+    stderr.write("Usage: installed-command.ts --report-shells\n");
+    return 2;
+  }
+  try {
+    const report = collectPlatformShellReport({
+      ...(io.platform === undefined ? {} : { platform: io.platform }),
+      ...(io.env === undefined ? {} : { env: io.env }),
+      ...(io.probeOptions === undefined
+        ? {}
+        : { probeOptions: io.probeOptions }),
+    });
+    stdout.write(`${JSON.stringify(report)}\n`);
+    return 0;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    stderr.write(`${detail}\n`);
+    return 1;
+  }
+}
+
+if (import.meta.main) {
+  process.exitCode = runInstalledCommandCli();
 }

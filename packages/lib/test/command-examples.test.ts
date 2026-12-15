@@ -15,7 +15,6 @@ import {
 } from "@boringparts/cli-contract";
 import { z } from "zod";
 
-import { renderCommandHelp } from "../src/help-projection.ts";
 import { englishHelpWording } from "./english-help.ts";
 
 const validatedRawCounts: string[] = [];
@@ -854,43 +853,141 @@ void test("example content still appears as its own segment when no examples hea
   );
   assert.match(writes[0] ?? "", /\n\n补充\n/);
 
-  const headinglessGroupedHelp = renderExamplesSection("foo*bar", [
-    ["get", "--", "O'Ada"],
-    ["get", "--", "line\nbreak"],
-  ]);
+  const { help: headinglessGroupedHelp } = await projectRootCliExamplesHelp({
+    rootName: "foo*bar",
+    examples: [{ paths: ["O'Ada"] }, { paths: ["line\nbreak"] }],
+  });
   assert.ok(
     headinglessGroupedHelp.includes(
-      '\n\n  sh, Bash, Zsh\n    \'foo*bar\' get \'--\' \'O\'\\\'\'Ada\'\n  PowerShell 7.6 · foo*bar · JSON\n    ["get","--","O\'Ada"]\n  foo*bar · JSON\n    ["get","--","line\\nbreak"]\n',
+      "\n\n  sh, Bash, Zsh\n    'foo*bar' '--' 'O'\\''Ada'\n  PowerShell 7.6 · foo*bar · JSON\n    [\"--\",\"O'Ada\"]\n  foo*bar · JSON\n    [\"--\",\"line\\nbreak\"]\n",
     ),
     headinglessGroupedHelp,
   );
 });
 
-function renderExamplesSection(
-  rootName: string,
-  argvs: readonly (readonly string[])[],
-  examplesHeading?: string,
-): string {
-  return renderCommandHelp({
-    rootName,
-    command: {
-      description: "Inspect",
-      synopsis: `${rootName} [--output <mode>]`,
-      fields: [],
-      usageConstraints: [],
-      examples: argvs.map((argv) => ({ argv })),
+const rootExampleInputSchema = z.object({
+  tags: z.array(z.string()).optional(),
+  paths: z.array(z.string()).optional(),
+});
+
+interface RootCliExampleSpec {
+  readonly tags?: readonly [string, ...string[]];
+  readonly paths?: readonly [string, ...string[]];
+  readonly outputMode?: "structured" | "text";
+}
+
+function toNonEmptyTuple(
+  items: readonly string[],
+): [string, ...string[]] | undefined {
+  const [first, ...rest] = items;
+  return first === undefined ? undefined : [first, ...rest];
+}
+
+function rootExampleOutputs(
+  mode: OutputExecutionFactory<"cmd", undefined, typeof rootExampleInputSchema>,
+) {
+  return {
+    default: "structured" as const,
+    modes: {
+      structured: mode
+        .atomic({
+          success: { kind: "completion" },
+          failures: {},
+          handler: ({ outcome }) => outcome.completion(),
+        })
+        .structured({ description: "Structured" }),
+      text: mode
+        .atomic({
+          success: { kind: "completion" },
+          failures: {},
+          handler: ({ outcome }) => outcome.completion(),
+        })
+        .text({
+          description: "Text",
+          success: () => text.silent,
+          failures: {},
+        }),
     },
-    children: [],
-    controls: {
-      help: {
-        longOption: "--help",
-        ...(examplesHeading === undefined
-          ? {}
-          : { headings: { examples: examplesHeading } }),
-        wording: englishHelpWording,
+  };
+}
+
+async function projectRootCliExamplesHelp(options: {
+  readonly rootName: string;
+  readonly examples: readonly RootCliExampleSpec[];
+  readonly examplesHeading?: string;
+}): Promise<{
+  readonly help: string;
+  readonly argvs: readonly (readonly string[])[];
+}> {
+  const define = defineCli();
+
+  const cli = define({
+    root: "cmd",
+    help: helpCapability({
+      ...(options.examplesHeading === undefined
+        ? {}
+        : { headings: { examples: options.examplesHeading } }),
+      wording: englishHelpWording,
+    }),
+    usageFailureExitCode: 64,
+    commands: {
+      cmd: {
+        kind: "rootCommand",
+        name: options.rootName,
+        description: "Inspect",
+        fields: {
+          tags: {
+            kind: "repeatableOption",
+            longOption: "--tag",
+            description: "Tags",
+          },
+          paths: {
+            kind: "variadicPositional",
+            description: "Paths",
+          },
+        },
+        input: rootExampleInputSchema,
+        outputs: rootExampleOutputs,
+        examples: options.examples.map((example) => {
+          const tags =
+            example.tags === undefined
+              ? undefined
+              : toNonEmptyTuple(example.tags);
+          const paths =
+            example.paths === undefined
+              ? undefined
+              : toNonEmptyTuple(example.paths);
+          return {
+            input: {
+              ...(tags === undefined ? {} : { tags }),
+              ...(paths === undefined ? {} : { paths }),
+            },
+            ...(example.outputMode === undefined
+              ? {}
+              : { outputMode: example.outputMode }),
+          };
+        }),
       },
     },
   });
+
+  const argvs = (cli.manifest.commands.cmd.examples ?? []).map(
+    (item) => item.argv,
+  );
+  const writes: string[] = [];
+  const termination = await executeCli(cli, {
+    invocation: parseCliInvocation(cli, ["--help"]),
+    dependencies: undefined,
+    write: ({ chunk }) => {
+      writes.push(chunk);
+    },
+  });
+  assert.deepEqual(termination, {
+    kind: "help",
+    command: "cmd",
+    exitCode: 0,
+  });
+  return { help: writes.join(""), argvs };
 }
 
 void test("help projects shared lines, per-shell quoting, PowerShell-only JSON, and universal JSON from rootName and argv", async () => {
@@ -1051,45 +1148,78 @@ void test("help projects shared lines, per-shell quoting, PowerShell-only JSON, 
   );
 
   // 5. Root name handling across ordinary, reserved, multi-word, wildcard/tilde, and special JSON headers
-  assert.ok(
-    renderExamplesSection(
+  for (const [rootName, example, expectedFragment] of [
+    [
       "node ./cli.js",
-      [["get", "--", "alice"]],
-      "Examples",
-    ).includes(
-      "  sh, Bash, Zsh\n    'node ./cli.js' get '--' alice\n  PowerShell 7.6\n    & 'node ./cli.js' get '--' alice\n",
-    ),
-  );
-  assert.ok(
-    renderExamplesSection("repeat", [["get"]], "Examples").includes(
-      "  sh, Bash, Zsh\n    'repeat' get\n  PowerShell 7.6\n    & 'repeat' get\n",
-    ),
-  );
-  assert.ok(
-    renderExamplesSection("foo*bar", [["get"]], "Examples").includes(
-      "  sh, Bash, Zsh\n    'foo*bar' get\n  PowerShell 7.6 · foo*bar · JSON\n    [\"get\"]\n",
-    ),
-  );
-  assert.ok(
-    renderExamplesSection("~/tool", [["get"]], "Examples").includes(
-      "  sh, Bash, Zsh\n    '~/tool' get\n  PowerShell 7.6 · ~/tool · JSON\n    [\"get\"]\n",
-    ),
-  );
-  assert.ok(
-    renderExamplesSection("a · b", [["get\nline"]], "Examples").includes(
-      '  "a · b" · JSON\n    ["get\\nline"]\n',
-    ),
-  );
-  assert.ok(
-    renderExamplesSection("tool\nname", [["get"]], "Examples").includes(
-      '  "tool\\nname" · JSON\n    ["get"]\n',
-    ),
-  );
-  assert.ok(
-    renderExamplesSection(" spaced ", [["get\nline"]], "Examples").includes(
-      '  " spaced " · JSON\n    ["get\\nline"]\n',
-    ),
-  );
+      { paths: ["alice"] },
+      "  sh, Bash, Zsh\n    'node ./cli.js' '--' alice\n  PowerShell 7.6\n    & 'node ./cli.js' '--' alice\n",
+    ],
+    [
+      "repeat",
+      {},
+      "  sh, Bash, Zsh\n    'repeat'\n  PowerShell 7.6\n    & 'repeat'\n",
+    ],
+    [
+      "foo*bar",
+      { paths: ["alice"] },
+      "  sh, Bash, Zsh\n    'foo*bar' '--' alice\n  PowerShell 7.6 · foo*bar · JSON\n    [\"--\",\"alice\"]\n",
+    ],
+    [
+      "~/tool",
+      { paths: ["alice"] },
+      "  sh, Bash, Zsh\n    '~/tool' '--' alice\n  PowerShell 7.6 · ~/tool · JSON\n    [\"--\",\"alice\"]\n",
+    ],
+    [
+      "a · b",
+      { paths: ["line\nbreak"] },
+      '  "a · b" · JSON\n    ["--","line\\nbreak"]\n',
+    ],
+    [
+      "tool\nname",
+      { paths: ["alice"] },
+      '  "tool\\nname" · JSON\n    ["--","alice"]\n',
+    ],
+    [
+      " spaced ",
+      { paths: ["line\nbreak"] },
+      '  " spaced " · JSON\n    ["--","line\\nbreak"]\n',
+    ],
+    [
+      'say "hi"',
+      { paths: ["line\nbreak"] },
+      '  "say \\"hi\\"" · JSON\n    ["--","line\\nbreak"]\n',
+    ],
+    [
+      "C:\\bin\\cli",
+      { paths: ["line\nbreak"] },
+      '  "C:\\\\bin\\\\cli" · JSON\n    ["--","line\\nbreak"]\n',
+    ],
+    [
+      "a ·",
+      { paths: ["line\nbreak"] },
+      '  "a ·" · JSON\n    ["--","line\\nbreak"]\n',
+    ],
+    [
+      "· b",
+      { paths: ["line\nbreak"] },
+      '  "· b" · JSON\n    ["--","line\\nbreak"]\n',
+    ],
+    [
+      "·",
+      { paths: ["line\nbreak"] },
+      '  "·" · JSON\n    ["--","line\\nbreak"]\n',
+    ],
+  ] as const) {
+    const { help: rootSpecificHelp } = await projectRootCliExamplesHelp({
+      rootName,
+      examples: [example],
+      examplesHeading: "Examples",
+    });
+    assert.ok(
+      rootSpecificHelp.includes(expectedFragment),
+      `Expected ${JSON.stringify(expectedFragment)} in:\n${rootSpecificHelp}`,
+    );
+  }
 });
 
 void test("defineCli preserves display-restricted valid examples and projects cross-shell lines for copyable special tokens and reserved roots", async () => {
@@ -1189,19 +1319,26 @@ void test("defineCli preserves display-restricted valid examples and projects cr
   assert.ok(posixLine.startsWith("'repeat' "), posixLine);
   assert.ok(help.includes("  PowerShell 7.6 · repeat · JSON\n"));
 
+  const secondExampleArgv = manifestExamples?.[1]?.argv ?? [];
   assert.deepEqual(parsePosixCommandLineOracle(posixLine), [
     "repeat",
     ...firstExampleArgv,
   ]);
-  verifyProjectedHelpAgainstOracles("repeat", firstExampleArgv);
-  verifyProjectedHelpAgainstOracles(
-    "repeat",
-    manifestExamples?.[1]?.argv ?? [],
+  assert.ok(
+    help.includes(
+      '  repeat · JSON\n    ["--tag=line\\nbreak","--tag=esc\\u001b[31m","--tag=csi\\u009b31m","--tag=u2028\\u2028","--","plain","~\\\\path"]\n',
+    ),
+    help,
   );
+  verifyRenderedExamplesInvariants(help, "repeat", [
+    firstExampleArgv,
+    secondExampleArgv,
+  ]);
 
   // Also test reserved root names defined through public defineCli across POSIX/Bash/Zsh/PowerShell.
   for (const reservedRoot of [
     "if",
+    "IF",
     "for",
     "foreach",
     "nocorrect",
@@ -1259,73 +1396,6 @@ void test("defineCli preserves display-restricted valid examples and projects cr
 });
 
 const oracleBareSafePattern = /^[A-Za-z_][A-Za-z0-9_-]*$/;
-const oraclePosixReserved = new Set([
-  "case",
-  "coproc",
-  "do",
-  "done",
-  "elif",
-  "else",
-  "end",
-  "esac",
-  "fi",
-  "for",
-  "foreach",
-  "function",
-  "if",
-  "in",
-  "nocorrect",
-  "noglob",
-  "repeat",
-  "select",
-  "then",
-  "time",
-  "until",
-  "while",
-]);
-const oraclePowerShellKeywords = new Set([
-  "begin",
-  "break",
-  "catch",
-  "class",
-  "clean",
-  "configuration",
-  "continue",
-  "data",
-  "define",
-  "do",
-  "dynamicparam",
-  "else",
-  "elseif",
-  "end",
-  "enum",
-  "exit",
-  "filter",
-  "finally",
-  "for",
-  "foreach",
-  "from",
-  "function",
-  "hidden",
-  "if",
-  "in",
-  "inlinescript",
-  "parallel",
-  "param",
-  "process",
-  "return",
-  "sequence",
-  "static",
-  "switch",
-  "throw",
-  "trap",
-  "try",
-  "until",
-  "using",
-  "var",
-  "while",
-  "workflow",
-]);
 
 function assertNoControlOrLineSeparators(
   textValue: string,
@@ -1370,9 +1440,6 @@ function parsePosixCommandLineOracle(line: string): string[] {
       token = line.slice(start, index);
       if (!oracleBareSafePattern.test(token)) {
         throw new Error(`Unsafe bare POSIX token: ${JSON.stringify(token)}`);
-      }
-      if (tokens.length === 0 && oraclePosixReserved.has(token)) {
-        throw new Error(`Unquoted POSIX reserved command word: ${token}`);
       }
       tokens.push(token);
       continue;
@@ -1463,11 +1530,6 @@ function parsePowerShellCommandLineOracle(line: string): string[] {
     if (!oracleBareSafePattern.test(bareCmd)) {
       throw new Error(`Unsafe bare PowerShell command: ${bareCmd}`);
     }
-    if (oraclePowerShellKeywords.has(bareCmd.toLowerCase())) {
-      throw new Error(
-        `Unquoted PowerShell keyword in command position: ${bareCmd}`,
-      );
-    }
     tokens.push(bareCmd);
   }
 
@@ -1525,9 +1587,12 @@ function parseExamplesSectionLines(helpText: string): readonly string[] {
   if (markerIndex < 0) {
     throw new Error("Missing Examples heading in rendered help");
   }
-  const section = helpText
-    .slice(markerIndex + marker.length)
-    .replace(/\n$/, "");
+  const rest = helpText.slice(markerIndex + marker.length);
+  const nextSectionIndex = rest.indexOf("\n\n");
+  const section =
+    nextSectionIndex >= 0
+      ? rest.slice(0, nextSectionIndex)
+      : rest.replace(/\n$/, "");
   return section.split("\n");
 }
 
@@ -1557,169 +1622,134 @@ function decodeJsonHeaderRootOracle(rootSegment: string): string {
   return rootSegment;
 }
 
-function verifyProjectedHelpAgainstOracles(
+function verifyRenderedExamplesInvariants(
+  help: string,
   rootName: string,
-  argv: readonly string[],
+  expectedArgvs: readonly (readonly string[])[],
 ): void {
-  const help = renderExamplesSection(rootName, [argv], "Examples");
   const lines = parseExamplesSectionLines(help);
   const expectedShellOrder = ["sh", "Bash", "Zsh", "PowerShell 7.6"] as const;
-  const seenShells = new Set<string>();
+  const expectedShellSet = new Set<string>(expectedShellOrder);
+  let lineIndex = 0;
 
-  const hasControlOrSep = [rootName, ...argv].some((token) => {
-    for (let index = 0; index < token.length; index += 1) {
-      const code = token.charCodeAt(index);
-      if (
-        code <= 0x1f ||
-        (code >= 0x7f && code <= 0x9f) ||
-        code === 0x2028 ||
-        code === 0x2029
-      ) {
-        return true;
-      }
-    }
-    return false;
-  });
-  const powerShellMustFallback =
-    hasControlOrSep ||
-    rootName.startsWith("~") ||
-    /[*?[\]]/.test(rootName) ||
-    argv.some(
-      (token) =>
-        token === "--%" ||
-        token === "~" ||
-        token.startsWith("~/") ||
-        token.startsWith("~\\"),
-    );
-
-  // Case A: Single unlabelled command line (all 4 targets identical)
-  if (lines.length === 1) {
-    const line = lines[0];
+  for (const argv of expectedArgvs) {
+    const line = lines[lineIndex];
     if (
       line === undefined ||
       !line.startsWith("  ") ||
       line.startsWith("    ")
     ) {
       throw new Error(
-        `Malformed single example line: ${JSON.stringify(lines)}`,
+        `Malformed example entry at line ${lineIndex}: ${JSON.stringify(lines)}`,
       );
     }
-    const command = line.slice(2);
-    assert.equal(hasControlOrSep, false);
-    assert.equal(powerShellMustFallback, false);
-    assert.deepEqual(parsePosixCommandLineOracle(command), [rootName, ...argv]);
-    assert.deepEqual(parsePowerShellCommandLineOracle(command), [
-      rootName,
-      ...argv,
-    ]);
-    return;
-  }
 
-  // Case B: Single universal JSON block (all 4 targets degraded)
-  if (
-    lines.length === 2 &&
-    lines[0]?.endsWith(" · JSON") &&
-    lines[0]?.startsWith("  ") &&
-    !lines[0].startsWith("    ")
-  ) {
-    const header = lines[0].slice(2);
-    const body = lines[1]?.startsWith("    ") ? lines[1].slice(4) : undefined;
-    if (body === undefined) {
-      throw new Error(
-        `Malformed universal JSON body: ${JSON.stringify(lines)}`,
-      );
+    const nextLine = lines[lineIndex + 1];
+    // Case A: Single unlabelled command line (all 4 targets identical)
+    if (nextLine === undefined || !nextLine.startsWith("    ")) {
+      const command = line.slice(2);
+      assert.deepEqual(parsePosixCommandLineOracle(command), [
+        rootName,
+        ...argv,
+      ]);
+      assert.deepEqual(parsePowerShellCommandLineOracle(command), [
+        rootName,
+        ...argv,
+      ]);
+      lineIndex += 1;
+      continue;
     }
-    assert.equal(hasControlOrSep, true);
-    assertNoControlOrLineSeparators(header, "universal JSON header");
-    assertNoControlOrLineSeparators(body, "universal JSON body");
-    const rootSegment = header.slice(0, -" · JSON".length);
-    assert.equal(decodeJsonHeaderRootOracle(rootSegment), rootName);
-    assert.deepEqual(JSON.parse(body), argv);
-    return;
-  }
 
-  // Case C: Grouped detail entries (2-space header, 4-space body)
-  assert.equal(
-    lines.length % 2,
-    0,
-    `Expected header/body pairs: ${JSON.stringify(lines)}`,
-  );
-  assert.ok(
-    lines.length >= 4,
-    `Expected at least 2 groups when labelled: ${JSON.stringify(lines)}`,
-  );
-  for (let index = 0; index < lines.length; index += 2) {
-    const headerLine = lines[index];
-    const bodyLine = lines[index + 1];
+    // Case B: Single universal JSON block (all 4 targets degraded)
     if (
-      headerLine === undefined ||
-      bodyLine === undefined ||
-      !headerLine.startsWith("  ") ||
-      headerLine.startsWith("    ") ||
-      !bodyLine.startsWith("    ")
+      line.endsWith(" · JSON") &&
+      (line.slice(2).startsWith('"') ||
+        !expectedShellOrder.some((shell) =>
+          line.slice(2).startsWith(`${shell} · `),
+        ))
     ) {
-      throw new Error(`Malformed grouped pair: ${JSON.stringify(lines)}`);
-    }
-    const header = headerLine.slice(2);
-    const body = bodyLine.slice(4);
-    assertNoControlOrLineSeparators(header, "grouped header");
-    assertNoControlOrLineSeparators(body, "grouped body");
-
-    if (header.endsWith(" · JSON")) {
-      const withoutSuffix = header.slice(0, -" · JSON".length);
-      const sepIndex = withoutSuffix.indexOf(" · ");
-      assert.ok(
-        sepIndex > 0,
-        `Missing shell separator in JSON header: ${header}`,
-      );
-      const shells = withoutSuffix.slice(0, sepIndex).split(", ");
-      const rootSegment = withoutSuffix.slice(sepIndex + 3);
+      const header = line.slice(2);
+      const body = nextLine.slice(4);
+      assertNoControlOrLineSeparators(header, "universal JSON header");
+      assertNoControlOrLineSeparators(body, "universal JSON body");
+      const rootSegment = header.slice(0, -" · JSON".length);
       assert.equal(decodeJsonHeaderRootOracle(rootSegment), rootName);
       assert.deepEqual(JSON.parse(body), argv);
-      for (const shell of shells) {
-        assert.ok(
-          expectedShellOrder.includes(
-            shell as (typeof expectedShellOrder)[number],
-          ),
-        );
-        assert.equal(seenShells.has(shell), false);
-        seenShells.add(shell);
-        if (shell === "PowerShell 7.6") {
-          assert.equal(powerShellMustFallback, true);
-        } else {
-          assert.equal(hasControlOrSep, true);
-        }
-      }
-    } else {
-      const shells = header.split(", ");
-      for (const shell of shells) {
-        assert.ok(
-          expectedShellOrder.includes(
-            shell as (typeof expectedShellOrder)[number],
-          ),
-        );
-        assert.equal(seenShells.has(shell), false);
-        seenShells.add(shell);
-        if (shell === "PowerShell 7.6") {
-          assert.equal(powerShellMustFallback, false);
-          assert.deepEqual(parsePowerShellCommandLineOracle(body), [
-            rootName,
-            ...argv,
-          ]);
-        } else {
-          assert.equal(hasControlOrSep, false);
-          assert.deepEqual(parsePosixCommandLineOracle(body), [
-            rootName,
-            ...argv,
-          ]);
-        }
-      }
+      lineIndex += 2;
+      continue;
     }
+
+    // Case C: Grouped detail entries covering every shell once in canonical order
+    const seenShells = new Set<string>();
+    const seenGroupKeys = new Set<string>();
+    while (seenShells.size < expectedShellOrder.length) {
+      const headerLine = lines[lineIndex];
+      const bodyLine = lines[lineIndex + 1];
+      if (
+        headerLine === undefined ||
+        bodyLine === undefined ||
+        !headerLine.startsWith("  ") ||
+        headerLine.startsWith("    ") ||
+        !bodyLine.startsWith("    ")
+      ) {
+        throw new Error(`Malformed grouped pair: ${JSON.stringify(lines)}`);
+      }
+      const header = headerLine.slice(2);
+      const body = bodyLine.slice(4);
+      assertNoControlOrLineSeparators(header, "grouped header");
+      assertNoControlOrLineSeparators(body, "grouped body");
+
+      if (header.endsWith(" · JSON")) {
+        const withoutSuffix = header.slice(0, -" · JSON".length);
+        const sepIndex = withoutSuffix.indexOf(" · ");
+        assert.ok(
+          sepIndex > 0,
+          `Missing shell separator in JSON header: ${header}`,
+        );
+        const shells = withoutSuffix.slice(0, sepIndex).split(", ");
+        const rootSegment = withoutSuffix.slice(sepIndex + 3);
+        assert.equal(decodeJsonHeaderRootOracle(rootSegment), rootName);
+        assert.deepEqual(JSON.parse(body), argv);
+        const groupKey = `json:${rootSegment}\0${body}`;
+        assert.equal(seenGroupKeys.has(groupKey), false);
+        seenGroupKeys.add(groupKey);
+        for (const shell of shells) {
+          assert.ok(expectedShellSet.has(shell));
+          assert.equal(seenShells.has(shell), false);
+          seenShells.add(shell);
+        }
+      } else {
+        const groupKey = `cmd:${body}`;
+        assert.equal(seenGroupKeys.has(groupKey), false);
+        seenGroupKeys.add(groupKey);
+        const shells = header.split(", ");
+        for (const shell of shells) {
+          assert.ok(expectedShellSet.has(shell));
+          assert.equal(seenShells.has(shell), false);
+          seenShells.add(shell);
+          if (shell === "PowerShell 7.6") {
+            assert.deepEqual(parsePowerShellCommandLineOracle(body), [
+              rootName,
+              ...argv,
+            ]);
+          } else {
+            assert.deepEqual(parsePosixCommandLineOracle(body), [
+              rootName,
+              ...argv,
+            ]);
+          }
+        }
+      }
+      lineIndex += 2;
+    }
+
+    assert.deepEqual(
+      expectedShellOrder.filter((shell) => seenShells.has(shell)),
+      [...expectedShellOrder],
+    );
   }
-  assert.deepEqual(
-    expectedShellOrder.filter((shell) => seenShells.has(shell)),
-    [...expectedShellOrder],
-  );
+
+  assert.equal(lineIndex, lines.length);
 }
 
 function createMulberry32(seed: number): () => number {
@@ -1732,23 +1762,76 @@ function createMulberry32(seed: number): () => number {
   };
 }
 
-function shrinkFailingArgv(
+async function shrinkFailingExampleSpec(
   rootName: string,
-  argv: readonly string[],
-  check: (candidateRoot: string, candidateArgv: readonly string[]) => void,
-): readonly string[] {
-  let current = [...argv];
+  spec: RootCliExampleSpec,
+  check: (
+    candidateRoot: string,
+    candidateSpec: RootCliExampleSpec,
+  ) => Promise<void>,
+): Promise<RootCliExampleSpec> {
+  let current = spec;
+  const fails = async (candidate: RootCliExampleSpec): Promise<boolean> => {
+    try {
+      await check(rootName, candidate);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  if (current.outputMode !== undefined) {
+    const withoutOutput = {
+      ...(current.tags === undefined ? {} : { tags: current.tags }),
+      ...(current.paths === undefined ? {} : { paths: current.paths }),
+    };
+    if (await fails(withoutOutput)) {
+      current = withoutOutput;
+    }
+  }
+
+  let tags = [...(current.tags ?? [])];
   let reduced = true;
-  while (reduced && current.length > 0) {
+  while (reduced && tags.length > 0) {
     reduced = false;
-    for (let index = 0; index < current.length; index += 1) {
-      const candidate = [
-        ...current.slice(0, index),
-        ...current.slice(index + 1),
+    for (let index = 0; index < tags.length; index += 1) {
+      const candidateTags = [...tags.slice(0, index), ...tags.slice(index + 1)];
+      const tagTuple = toNonEmptyTuple(candidateTags);
+      const candidate: RootCliExampleSpec = {
+        ...(tagTuple === undefined ? {} : { tags: tagTuple }),
+        ...(current.paths === undefined ? {} : { paths: current.paths }),
+        ...(current.outputMode === undefined
+          ? {}
+          : { outputMode: current.outputMode }),
+      };
+      if (await fails(candidate)) {
+        tags = candidateTags;
+        current = candidate;
+        reduced = true;
+        break;
+      }
+    }
+  }
+
+  let paths = current.paths === undefined ? undefined : [...current.paths];
+  reduced = true;
+  while (reduced && paths !== undefined && paths.length > 0) {
+    reduced = false;
+    for (let index = 0; index < paths.length; index += 1) {
+      const candidatePaths = [
+        ...paths.slice(0, index),
+        ...paths.slice(index + 1),
       ];
-      try {
-        check(rootName, candidate);
-      } catch {
+      const pathTuple = toNonEmptyTuple(candidatePaths);
+      const candidate: RootCliExampleSpec = {
+        ...(current.tags === undefined ? {} : { tags: current.tags }),
+        ...(current.outputMode === undefined
+          ? {}
+          : { outputMode: current.outputMode }),
+        ...(pathTuple === undefined ? {} : { paths: pathTuple }),
+      };
+      if (await fails(candidate)) {
+        paths = candidatePaths.length > 0 ? candidatePaths : undefined;
         current = candidate;
         reduced = true;
         break;
@@ -1758,7 +1841,7 @@ function shrinkFailingArgv(
   return current;
 }
 
-void test("fixed-seed generative combinations and named boundary matrix satisfy POSIX, PowerShell 7.6, and JSON round-trip invariants", () => {
+void test("fixed-seed generative combinations and named boundary matrix satisfy POSIX, PowerShell 7.6, and JSON round-trip invariants through public defineCli", async () => {
   const seed = 0x5eed0601;
   const nextRandom = createMulberry32(seed);
   const pick = <T>(items: readonly T[]): T => {
@@ -1798,7 +1881,6 @@ void test("fixed-seed generative combinations and named boundary matrix satisfy 
     " spaced ",
     'say "hi"',
     "C:\\bin\\cli",
-    "",
   ] as const;
 
   const specialValues = [
@@ -1872,78 +1954,224 @@ void test("fixed-seed generative combinations and named boundary matrix satisfy 
     "psep\u2029",
   ] as const;
 
-  // Named boundary suite covering every required token class explicitly
-  const namedCases: ReadonlyArray<readonly [string, readonly string[]]> = [
-    ["user", ["get", "--", "alice"]],
-    ["user", ["get", "--", ""]],
-    ["user", ["get", "--", "--"]],
-    ["user", ["get", "--", "--%"]],
-    ["user", ["get", "--", "~"]],
-    ["user", ["get", "--", "~/docs"]],
-    ["user", ["get", "--", "~\\docs"]],
-    ["user", ["--tag=a", "--tag=", "--tag=b", "--", "first", ""]],
-    ["user", ["--", "'", "''", "O'Ada", "O’Ada", "‘’‚‛"]],
-    ["user", ["--", 'say "hi"', "C:\\dir\\", "\\\\server\\share\\", 'a\\"']],
-    ["user", ["--", "中文", "👩‍💻", "👨‍👩‍👧‍👦", "❤️"]],
-    ["user", ["--", "$HOME", "$(id)", "`id`", "*.ts", "[0-9]", "!1"]],
-    ["user", ["--", "-leading", "--help", "-", "0x10", "1e3"]],
-    ["user", ["--", "line\nbreak"]],
-    ["user", ["--", "esc\x1b[31m", "csi\x9b31m", "lsep\u2028", "psep\u2029"]],
-    ["node ./cli.js", ["get", "--", "alice"]],
-    ["repeat", ["get", "--", "O'Ada"]],
-    ["O’Tool", []],
-    ["foo*bar", ["get", "--", "alice"]],
-    ["~cli", ["get", "--", "alice"]],
-    ["a · b", ["get", "--", "line\nbreak"]],
-    ["a ·", ["get", "--", "line\nbreak"]],
-    ["· b", ["get", "--", "line\nbreak"]],
-    [" spaced ", ["get", "--", "line\nbreak"]],
-    ['say "hi"', ["get", "--", "line\nbreak"]],
-    ["C:\\bin\\cli", ["get", "--", "line\nbreak"]],
+  // Named boundary suite covering every required token class and display form with direct literal expectations
+  const namedLiteralCases: ReadonlyArray<{
+    readonly rootName: string;
+    readonly spec: RootCliExampleSpec;
+    readonly expectedExamplesBlock: string;
+  }> = [
+    {
+      rootName: "user",
+      spec: { paths: ["alice"] },
+      expectedExamplesBlock: "  user '--' alice\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: [""] },
+      expectedExamplesBlock: "  user '--' ''\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["--"] },
+      expectedExamplesBlock: "  user '--' '--'\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["--%"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    user '--' '--%'\n  PowerShell 7.6 · user · JSON\n    [\"--\",\"--%\"]\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["~"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    user '--' '~'\n  PowerShell 7.6 · user · JSON\n    [\"--\",\"~\"]\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["~/docs"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    user '--' '~/docs'\n  PowerShell 7.6 · user · JSON\n    [\"--\",\"~/docs\"]\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["~\\docs"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    user '--' '~\\docs'\n  PowerShell 7.6 · user · JSON\n    [\"--\",\"~\\\\docs\"]\n",
+    },
+    {
+      rootName: "user",
+      spec: { tags: ["a", "", "b"], paths: ["first", ""] },
+      expectedExamplesBlock:
+        "  user '--tag=a' '--tag=' '--tag=b' '--' first ''\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["'", "''", "O'Ada", "O’Ada", "‘’‚‛"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    user '--' ''\\''' ''\\'''\\''' 'O'\\''Ada' 'O’Ada' '‘’‚‛'\n  PowerShell 7.6\n    user '--' '''' '''''' 'O''Ada' 'O'’Ada' ''‘'’'‚'‛'\n",
+    },
+    {
+      rootName: "user",
+      spec: {
+        paths: ['say "hi"', "C:\\dir\\", "\\\\server\\share\\", 'a\\"'],
+      },
+      expectedExamplesBlock:
+        "  user '--' 'say \"hi\"' 'C:\\dir\\' '\\\\server\\share\\' 'a\\\"'\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["中文", "👩‍💻", "👨‍👩‍👧‍👦", "❤️"] },
+      expectedExamplesBlock: "  user '--' '中文' '👩‍💻' '👨‍👩‍👧‍👦' '❤️'\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["$HOME", "$(id)", "`id`", "*.ts", "[0-9]", "!1"] },
+      expectedExamplesBlock:
+        "  user '--' '$HOME' '$(id)' '`id`' '*.ts' '[0-9]' '!1'\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["-leading", "--help", "-", "0x10", "1e3"] },
+      expectedExamplesBlock:
+        "  user '--' '-leading' '--help' '-' '0x10' '1e3'\n",
+    },
+    {
+      rootName: "user",
+      spec: { paths: ["line\nbreak"] },
+      expectedExamplesBlock: '  user · JSON\n    ["--","line\\nbreak"]\n',
+    },
+    {
+      rootName: "user",
+      spec: {
+        paths: ["esc\x1b[31m", "csi\x9b31m", "lsep\u2028", "psep\u2029"],
+      },
+      expectedExamplesBlock:
+        '  user · JSON\n    ["--","esc\\u001b[31m","csi\\u009b31m","lsep\\u2028","psep\\u2029"]\n',
+    },
+    {
+      rootName: "node ./cli.js",
+      spec: { paths: ["alice"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    'node ./cli.js' '--' alice\n  PowerShell 7.6\n    & 'node ./cli.js' '--' alice\n",
+    },
+    {
+      rootName: "repeat",
+      spec: { paths: ["O'Ada"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    'repeat' '--' 'O'\\''Ada'\n  PowerShell 7.6\n    & 'repeat' '--' 'O''Ada'\n",
+    },
+    {
+      rootName: "O’Tool",
+      spec: {},
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    'O’Tool'\n  PowerShell 7.6\n    & 'O'’Tool'\n",
+    },
+    {
+      rootName: "foo*bar",
+      spec: { paths: ["alice"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    'foo*bar' '--' alice\n  PowerShell 7.6 · foo*bar · JSON\n    [\"--\",\"alice\"]\n",
+    },
+    {
+      rootName: "~cli",
+      spec: { paths: ["alice"] },
+      expectedExamplesBlock:
+        "  sh, Bash, Zsh\n    '~cli' '--' alice\n  PowerShell 7.6 · ~cli · JSON\n    [\"--\",\"alice\"]\n",
+    },
+    {
+      rootName: "a · b",
+      spec: { paths: ["line\nbreak"] },
+      expectedExamplesBlock: '  "a · b" · JSON\n    ["--","line\\nbreak"]\n',
+    },
+    {
+      rootName: "a ·",
+      spec: { paths: ["line\nbreak"] },
+      expectedExamplesBlock: '  "a ·" · JSON\n    ["--","line\\nbreak"]\n',
+    },
+    {
+      rootName: "· b",
+      spec: { paths: ["line\nbreak"] },
+      expectedExamplesBlock: '  "· b" · JSON\n    ["--","line\\nbreak"]\n',
+    },
+    {
+      rootName: " spaced ",
+      spec: { paths: ["line\nbreak"] },
+      expectedExamplesBlock: '  " spaced " · JSON\n    ["--","line\\nbreak"]\n',
+    },
+    {
+      rootName: 'say "hi"',
+      spec: { paths: ["line\nbreak"] },
+      expectedExamplesBlock:
+        '  "say \\"hi\\"" · JSON\n    ["--","line\\nbreak"]\n',
+    },
+    {
+      rootName: "C:\\bin\\cli",
+      spec: { paths: ["line\nbreak"] },
+      expectedExamplesBlock:
+        '  "C:\\\\bin\\\\cli" · JSON\n    ["--","line\\nbreak"]\n',
+    },
   ];
 
-  const runCase = (
-    caseLabel: string,
+  const verifyGeneratedCase = async (
     rootName: string,
-    argv: readonly string[],
-  ): void => {
-    try {
-      verifyProjectedHelpAgainstOracles(rootName, argv);
-    } catch (error) {
-      const minimalArgv = shrinkFailingArgv(
-        rootName,
-        argv,
-        verifyProjectedHelpAgainstOracles,
-      );
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `Failure in ${caseLabel} (seed=0x${seed.toString(16)}), minimal root=${JSON.stringify(rootName)}, minimal argv=${JSON.stringify(minimalArgv)}: ${message}`,
-      );
-    }
+    spec: RootCliExampleSpec,
+  ): Promise<string> => {
+    const { help, argvs } = await projectRootCliExamplesHelp({
+      rootName,
+      examples: [spec],
+      examplesHeading: "Examples",
+    });
+    verifyRenderedExamplesInvariants(help, rootName, argvs);
+    return help;
   };
 
-  for (const [index, [rootName, argv]] of namedCases.entries()) {
-    runCase(`namedCase[${index}]`, rootName, argv);
+  for (const [index, namedCase] of namedLiteralCases.entries()) {
+    const help = await verifyGeneratedCase(namedCase.rootName, namedCase.spec);
+    assert.ok(
+      help.endsWith(`Examples\n${namedCase.expectedExamplesBlock}`),
+      `namedLiteralCases[${index}] mismatch:\nExpected suffix:\n${namedCase.expectedExamplesBlock}\nActual help:\n${help}`,
+    );
   }
 
   for (let iteration = 0; iteration < 300; iteration += 1) {
     const rootName = pick(rootNames);
-    const argv: string[] = [];
-    if (nextRandom() < 0.5) argv.push("subcmd");
-    if (nextRandom() < 0.4)
-      argv.push(`--output=${pick(["structured", "text"])}`);
+    const outputMode =
+      nextRandom() < 0.4 ? pick(["structured", "text"] as const) : undefined;
     const optionCount = Math.floor(nextRandom() * 3);
+    const rawTags: string[] = [];
     for (let opt = 0; opt < optionCount; opt += 1) {
-      const val = pick(specialValues);
-      argv.push(`--tag=${val}`);
+      rawTags.push(pick(specialValues));
     }
+    const tags = toNonEmptyTuple(rawTags);
+    const rawPaths: string[] = [];
     if (nextRandom() < 0.7) {
-      argv.push("--");
       const posCount = 1 + Math.floor(nextRandom() * 4);
       for (let pos = 0; pos < posCount; pos += 1) {
-        argv.push(pick(specialValues));
+        rawPaths.push(pick(specialValues));
       }
     }
-    runCase(`generated[${iteration}]`, rootName, argv);
+    const paths = toNonEmptyTuple(rawPaths);
+    const spec: RootCliExampleSpec = {
+      ...(tags === undefined ? {} : { tags }),
+      ...(paths === undefined ? {} : { paths }),
+      ...(outputMode === undefined ? {} : { outputMode }),
+    };
+    try {
+      await verifyGeneratedCase(rootName, spec);
+    } catch (error) {
+      const minimalSpec = await shrinkFailingExampleSpec(
+        rootName,
+        spec,
+        async (candidateRoot, candidateSpec) => {
+          await verifyGeneratedCase(candidateRoot, candidateSpec);
+        },
+      );
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Failure in generated[${iteration}] (seed=0x${seed.toString(16)}), minimal root=${JSON.stringify(rootName)}, minimal spec=${JSON.stringify(minimalSpec)}: ${message}`,
+        { cause: error },
+      );
+    }
   }
 });
