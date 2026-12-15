@@ -463,10 +463,28 @@ const unnegatedFalseFlagCommand = define.command("inspect")({
   ],
 });
 
+const rootSchemaVersion: "7" = root.manifest.schemaVersion;
+const leafSchemaVersion: "7" = leaf.manifest.schemaVersion;
+// @ts-expect-error Manifest schemaVersion is now "7", not "6".
+const legacyRootSchemaVersion: "6" = root.manifest.schemaVersion;
+// @ts-expect-error Hierarchy manifest schemaVersion is now "7", not "6".
+const legacyLeafSchemaVersion: "6" = leaf.manifest.schemaVersion;
+
 const manifestExample: CommandExampleManifest = {
   argv: ["inspect", "--count=3"],
+};
+const manifestExampleWithMode: CommandExampleManifest<"structured"> = {
+  argv: ["inspect", "--output=structured", "--count=3"],
+  outputMode: "structured",
+};
+const legacyManifestExample: CommandExampleManifest = {
+  argv: ["inspect", "--count=3"],
+  // @ts-expect-error CommandExampleManifest v7 removed the shell property.
   shell: "'tool' 'inspect' '--count=3'",
 };
+const firstLeafExample = leaf.manifest.commands.inspect.examples?.[0];
+// @ts-expect-error Manifest examples no longer expose the removed shell field.
+const legacyExampleShell: unknown = firstLeafExample?.shell;
 
 void root;
 void leaf;
@@ -479,4 +497,12 @@ void misspelledMemberCommand;
 void readonlyArrayCommand;
 void emptyRepeatableCommand;
 void unnegatedFalseFlagCommand;
+void rootSchemaVersion;
+void leafSchemaVersion;
+void legacyRootSchemaVersion;
+void legacyLeafSchemaVersion;
 void manifestExample;
+void manifestExampleWithMode;
+void legacyManifestExample;
+void firstLeafExample;
+void legacyExampleShell;

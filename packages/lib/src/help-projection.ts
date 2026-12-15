@@ -958,6 +958,7 @@ export interface HelpProjectionChild {
 }
 
 export type HelpProjectionInput = Readonly<{
+  readonly rootName: string;
   readonly command: Readonly<{
     readonly description: string;
     readonly synopsis: string;
@@ -1045,7 +1046,9 @@ export function renderCommandHelp(input: HelpProjectionInput): string {
   appendHelpSegment(
     segments,
     headings?.examples,
-    input.command.examples.map((example) => helpLine(example.shell)),
+    input.command.examples.map((example) =>
+      helpLine(projectCommandExample(input.rootName, example.argv)),
+    ),
   );
   appendHelpSegment(
     segments,
@@ -1068,6 +1071,17 @@ type HelpEntry =
 
 function helpLine(value: string): HelpEntry {
   return { kind: "line", value };
+}
+
+function projectCommandExample(
+  rootName: string,
+  argv: readonly string[],
+): string {
+  return [rootName, ...argv].map(quotePosixShellToken).join(" ");
+}
+
+function quotePosixShellToken(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function helpDetail(summary: string, detail: string): HelpEntry {
