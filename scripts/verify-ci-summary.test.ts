@@ -276,8 +276,12 @@ void test("CI workflows enforce shared artifact flow, minimal permissions, fail-
       );
     }
 
-    // Minimal read-only permissions: no write scopes, no id-token, no publish environment.
-    assert.match(content, /^permissions:\s*\n\s+contents:\s*read\b/m, label);
+    // Minimal read-only permissions: actions: read + contents: read, no write scopes, no id-token, no publish environment.
+    assert.match(
+      content,
+      /^permissions:\s*\n\s+actions:\s*read\s*\n\s+contents:\s*read\b/m,
+      label,
+    );
     assert.doesNotMatch(content, /:\s*write\b/i, label);
     assert.doesNotMatch(content, /\bid-token\b/i, label);
     assert.doesNotMatch(content, /\benvironment:\s*npm\b/i, label);
@@ -292,7 +296,7 @@ void test("CI workflows enforce shared artifact flow, minimal permissions, fail-
   assert.match(checkWorkflow, /if-no-files-found:\s*error/);
   assert.match(
     checkWorkflow,
-    /uses:\s*\.\/\.github\/workflows\/verify-artifact\.yml/,
+    /verify:[\s\S]*permissions:\s*\n\s+actions:\s*read\s*\n\s+contents:\s*read\s*\n\s+uses:\s*\.\/\.github\/workflows\/verify-artifact\.yml/,
   );
   assert.match(checkWorkflow, /artifact-source:\s*tarball/);
   assert.match(
@@ -327,11 +331,10 @@ void test("CI workflows enforce shared artifact flow, minimal permissions, fail-
   assert.match(verifyWorkflow, /PowerShell-7\.6\.\d+-win-x64\.zip/);
   assert.match(verifyWorkflow, /GITHUB_PATH/);
   assert.match(verifyWorkflow, /probePlatformRequiredShells/);
-  assert.match(verifyWorkflow, /actions\/download-artifact@[0-9a-f]{40}/);
-  assert.match(
-    verifyWorkflow,
-    /artifact-ids:\s*\$\{\{\s*inputs\.artifact-id\s*\}\}/,
+  const downloadTokenMatches = verifyWorkflow.match(
+    /uses:\s*actions\/download-artifact@[0-9a-f]{40}[\s\S]*?with:\s*\n\s+github-token:\s*\$\{\{\s*github\.token\s*\}\}\s*\n\s+artifact-ids:\s*\$\{\{\s*inputs\.artifact-id\s*\}\}/g,
   );
+  assert.equal(downloadTokenMatches?.length, 2);
   assert.match(
     verifyWorkflow,
     /node --conditions=source scripts\/task-gates\.ts check\b/,
