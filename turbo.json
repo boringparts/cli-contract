@@ -37,10 +37,6 @@
     "//#check:heavy": {
       "tags": ["quality:entry"]
     },
-    "//#check:workspace": {
-      "cache": false,
-      "tags": ["quality:conditional"]
-    },
     "//#fix": {
       "tags": ["work:repair"]
     },
@@ -68,6 +64,10 @@
       ],
       "cache": false,
       "tags": ["quality:heavy"]
+    },
+    "//#test": {
+      "outputs": [],
+      "tags": ["quality:light"]
     },
     "//#typecheck": {
       "outputs": [],
