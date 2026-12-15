@@ -62,6 +62,12 @@
         "@boringparts/cli-contract#build",
         "@cli-contract/example#build"
       ],
+      "passThroughEnv": [
+        "CLI_CONTRACT_VERIFY_TARBALL",
+        "CLI_CONTRACT_VERIFY_SHA256",
+        "CLI_CONTRACT_VERIFY_PACK_DIR",
+        "CLI_CONTRACT_VERIFY_SCOPE"
+      ],
       "cache": false,
       "tags": ["quality:heavy"]
     },
