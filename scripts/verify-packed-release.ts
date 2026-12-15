@@ -50,6 +50,7 @@ export interface VerifyPackedReleaseOptions {
 
 export interface PackedReleaseSummary {
   readonly scope: VerifyScope;
+  readonly planOnly?: boolean;
   readonly package: {
     readonly name: string;
     readonly version: string;
@@ -76,10 +77,11 @@ type ReleaseSource =
 interface VerificationRequest {
   readonly scope: VerifyScope;
   readonly source: ReleaseSource;
+  readonly planOnly: boolean;
 }
 
 const usageMessage =
-  "Usage: pnpm product:verify [-- [--pack-dir <Changesets pack-dir> | --tarball <file.tgz> [--sha256 <sri-or-hex>]] [--scope <all|package|runtime>]]";
+  "Usage: pnpm product:verify [-- [--pack-dir <Changesets pack-dir> [--plan-only] | --tarball <file.tgz> [--sha256 <sri-or-hex>]] [--scope <all|package|runtime>]]";
 
 const verifyEnvKeys = {
   packDir: "CLI_CONTRACT_VERIFY_PACK_DIR",
@@ -93,7 +95,9 @@ const verifyEnvKeys = {
  * invariants, the standalone TypeScript consumer matrix, and both supported
  * Node.js runtime baselines. Without `--pack-dir` or `--tarball`, packs the
  * workspace package once with `pnpm pack` into a temporary directory unless
- * `--scope runtime` requires an explicit candidate artifact.
+ * `--scope runtime` requires an explicit candidate artifact. With `--plan-only`,
+ * validates a Changesets `--pack-dir` publish plan, integrity digest, and
+ * archive contents without running consumer matrices or runtime checks.
  */
 export async function verifyPackedRelease(
   options: VerifyPackedReleaseOptions = {},
@@ -107,9 +111,11 @@ export async function verifyPackedRelease(
   const stdout = options.stdout ?? process.stdout;
   const stderr = options.stderr ?? process.stderr;
 
-  const { scope, source } = parseVerificationRequest(args, env, cwd);
-  const runPackageChecks = scope === "all" || scope === "package";
-  const runRuntimeChecks = scope === "all" || scope === "runtime";
+  const { scope, source, planOnly } = parseVerificationRequest(args, env, cwd);
+  const runPackageChecks =
+    !planOnly && (scope === "all" || scope === "package");
+  const runRuntimeChecks =
+    !planOnly && (scope === "all" || scope === "runtime");
   const generatedPackDirectory =
     source.kind === "pack"
       ? await mkdtemp(resolve(tempRoot, "cli-contract-pack-"))
@@ -119,9 +125,10 @@ export async function verifyPackedRelease(
   try {
     const runtimeMetadata =
       options.runtimeMetadata ?? (await readRuntimeMetadata(root, corePackage));
-    const expectedLicense = runPackageChecks
-      ? await readFile(resolve(root, "LICENSE"), "utf8")
-      : undefined;
+    const expectedLicense =
+      planOnly || runPackageChecks
+        ? await readFile(resolve(root, "LICENSE"), "utf8")
+        : undefined;
 
     const packed = await resolvePackedRelease(
       source,
@@ -176,6 +183,7 @@ export async function verifyPackedRelease(
 
     const summary: PackedReleaseSummary = {
       scope,
+      ...(planOnly ? { planOnly: true } : {}),
       package: {
         name: corePackage,
         version: packed.version,
@@ -253,6 +261,7 @@ function parseVerificationRequest(
   let cliTarball: string | undefined;
   let cliSha256: string | undefined;
   let cliScope: string | undefined;
+  let cliPlanOnly = false;
 
   for (let index = 0; index < values.length; index++) {
     const flag = values[index];
@@ -268,6 +277,9 @@ function parseVerificationRequest(
     } else if (flag === "--scope") {
       if (cliScope !== undefined) throw new Error(usageMessage);
       cliScope = readFlagValue(values, index++);
+    } else if (flag === "--plan-only") {
+      if (cliPlanOnly) throw new Error(usageMessage);
+      cliPlanOnly = true;
     } else {
       throw new Error(usageMessage);
     }
@@ -297,7 +309,19 @@ function parseVerificationRequest(
     "--scope",
     verifyEnvKeys.scope,
   );
-  const scope = parseVerifyScope(rawScope ?? "all");
+  if (
+    cliPlanOnly &&
+    (rawPackDir === undefined ||
+      rawTarball !== undefined ||
+      sha256 !== undefined ||
+      rawScope !== undefined)
+  ) {
+    throw new Error(
+      "--plan-only requires --pack-dir and cannot be combined with --tarball, --sha256, or --scope",
+    );
+  }
+
+  const scope = cliPlanOnly ? "package" : parseVerifyScope(rawScope ?? "all");
 
   if (rawPackDir !== undefined && rawTarball !== undefined) {
     throw new Error(usageMessage);
@@ -321,6 +345,7 @@ function parseVerificationRequest(
   if (rawPackDir !== undefined) {
     return {
       scope,
+      planOnly: cliPlanOnly,
       source: { kind: "pack-dir", packDirectory: resolve(cwd, rawPackDir) },
     };
   }
@@ -328,6 +353,7 @@ function parseVerificationRequest(
     if (sha256 !== undefined) validateSha256DigestFormat(sha256);
     return {
       scope,
+      planOnly: false,
       source: {
         kind: "tarball",
         tarball: resolve(cwd, rawTarball),
@@ -335,7 +361,7 @@ function parseVerificationRequest(
       },
     };
   }
-  return { scope, source: { kind: "pack" } };
+  return { scope, planOnly: false, source: { kind: "pack" } };
 }
 
 async function resolvePackedRelease(

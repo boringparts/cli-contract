@@ -248,6 +248,139 @@ void test("evaluateCiNeedsSummary and runCiSummary reject empty required list, m
   assert.match(failedCli.stderr, /verify: expected "success", got "skipped"/);
 });
 
+void test("evaluateCiNeedsSummary and runCiSummary validate --require-output non-empty job outputs", async () => {
+  const validSummary = evaluateCiNeedsSummary(
+    ["pack", "verify"],
+    JSON.stringify({
+      pack: {
+        result: "success",
+        outputs: { "pack-dir-artifact-id": "987654321" },
+      },
+      verify: { result: "success", outputs: {} },
+    }),
+    {
+      requiredOutputs: [{ job: "pack", output: "pack-dir-artifact-id" }],
+    },
+  );
+  assert.equal(validSummary.ok, true);
+  assert.deepEqual(validSummary.outputs, {
+    "pack.outputs.pack-dir-artifact-id": "987654321",
+  });
+  assert.match(
+    validSummary.summaryText,
+    /pack\.outputs\.pack-dir-artifact-id: 987654321/,
+  );
+
+  for (const [label, needs] of [
+    [
+      "missing outputs object",
+      { pack: { result: "success" }, verify: { result: "success" } },
+    ],
+    [
+      "empty artifact id",
+      {
+        pack: { result: "success", outputs: { "pack-dir-artifact-id": "" } },
+        verify: { result: "success" },
+      },
+    ],
+    [
+      "whitespace artifact id",
+      {
+        pack: { result: "success", outputs: { "pack-dir-artifact-id": "   " } },
+        verify: { result: "success" },
+      },
+    ],
+    [
+      "path-like artifact id",
+      {
+        pack: {
+          result: "success",
+          outputs: { "pack-dir-artifact-id": "../123" },
+        },
+        verify: { result: "success" },
+      },
+    ],
+  ] as const) {
+    const failed = evaluateCiNeedsSummary(
+      ["pack", "verify"],
+      JSON.stringify(needs),
+      {
+        requiredOutputs: [{ job: "pack", output: "pack-dir-artifact-id" }],
+      },
+    );
+    assert.equal(failed.ok, false, label);
+    assert.match(
+      failed.failures.join("\n"),
+      /pack\.outputs\.pack-dir-artifact-id/,
+      label,
+    );
+  }
+
+  assert.throws(
+    () =>
+      evaluateCiNeedsSummary(
+        ["verify"],
+        JSON.stringify({ verify: { result: "success" } }),
+        {
+          requiredOutputs: [{ job: "pack", output: "pack-dir-artifact-id" }],
+        },
+      ),
+    /not listed in required/i,
+  );
+
+  const okOut = createTextRecorder();
+  const okErr = createTextRecorder();
+  const okCode = await runCiSummary({
+    args: [
+      "--require",
+      "pack",
+      "--require",
+      "verify",
+      "--require-output",
+      "pack.pack-dir-artifact-id",
+    ],
+    env: {
+      CI_SUMMARY_NEEDS_JSON: JSON.stringify({
+        pack: {
+          result: "success",
+          outputs: { "pack-dir-artifact-id": "987654321" },
+        },
+        verify: { result: "success", outputs: {} },
+      }),
+    },
+    stdout: okOut.stream,
+    stderr: okErr.stream,
+  });
+  assert.equal(okCode, 0);
+  assert.equal(okErr.read(), "");
+
+  const failOut = createTextRecorder();
+  const failErr = createTextRecorder();
+  const failCode = await runCiSummary({
+    args: [
+      "--require",
+      "pack",
+      "--require",
+      "verify",
+      "--require-output",
+      "pack.pack-dir-artifact-id",
+    ],
+    env: {
+      CI_SUMMARY_NEEDS_JSON: JSON.stringify({
+        pack: {
+          result: "success",
+          outputs: { "pack-dir-artifact-id": "" },
+        },
+        verify: { result: "success", outputs: {} },
+      }),
+    },
+    stdout: failOut.stream,
+    stderr: failErr.stream,
+  });
+  assert.equal(failCode, 1);
+  assert.match(failErr.read(), /pack\.outputs\.pack-dir-artifact-id/);
+});
+
 void test("CI workflows enforce shared artifact flow, minimal permissions, fail-fast false, no repack fallback, and Root Check summary", async () => {
   const checkWorkflow = await readFile(
     resolve(repositoryRoot, ".github/workflows/check.yml"),
