@@ -299,6 +299,7 @@ function createHelpText(
   const schemaQuery = queryHelpSchema(compiled, command);
   const executable = isCommandGroup(command) ? undefined : command;
   return renderCommandHelp({
+    rootName: compiled.contract.grammar.root.name,
     command: {
       description: command.description,
       synopsis: command.usage.synopsis,

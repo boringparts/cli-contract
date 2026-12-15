@@ -131,6 +131,7 @@ void test("a successful lookup writes a text line group to stdout and exits zero
 });
 
 void test("declared examples drive the real lookup process and appear verbatim in help", () => {
+  assert.equal(cli.manifest.schemaVersion, "7");
   const lookup = cli.manifest.commands.lookup;
   if (lookup === undefined || lookup.kind !== "command") {
     throw new Error("missing lookup executable command manifest");
@@ -141,6 +142,7 @@ void test("declared examples drive the real lookup process and appear verbatim i
   const structuredExample = examples?.[1];
   assert.deepEqual(defaultExample?.argv, ["get", "--", "alice"]);
   assert.equal(defaultExample?.outputMode, undefined);
+  assert.equal(Object.hasOwn(defaultExample ?? {}, "shell"), false);
   assert.deepEqual(structuredExample?.argv, [
     "get",
     "--output=structured",
@@ -148,6 +150,7 @@ void test("declared examples drive the real lookup process and appear verbatim i
     "alice",
   ]);
   assert.equal(structuredExample?.outputMode, "structured");
+  assert.equal(Object.hasOwn(structuredExample ?? {}, "shell"), false);
 
   const defaultResult = invoke(...(defaultExample?.argv ?? []));
   assert.equal(defaultResult.status, 0);
@@ -168,14 +171,17 @@ void test("declared examples drive the real lookup process and appear verbatim i
   assert.equal(help.status, 0);
   assert.equal(help.stderr, "");
   assert.ok(help.stdout.includes("Examples"));
-  assert.ok(help.stdout.includes(`  ${defaultExample?.shell}`));
-  assert.ok(help.stdout.includes(`  ${structuredExample?.shell}`));
+  assert.ok(help.stdout.includes("  user get '--' alice\n"));
+  assert.ok(
+    help.stdout.includes("  user get '--output=structured' '--' alice\n"),
+  );
 });
 
 void test("summary next links complete contract discovery through the real example process without business input", () => {
   const rootDirectory = queryCliContract(cli, { path: [] });
   assert.equal(rootDirectory.kind, "directory");
   if (rootDirectory.kind !== "directory") return;
+  assert.equal(rootDirectory.schemaVersion, "7");
   const rootResult = invoke("--schema");
   assert.equal(rootResult.status, 0);
   assert.equal(rootResult.stderr, "");
@@ -193,6 +199,8 @@ void test("summary next links complete contract discovery through the real examp
   const summary = queryCliContract(cli, { path: ["get"] });
   assert.equal(summary.kind, "summary");
   if (summary.kind !== "summary") return;
+  assert.equal(summary.schemaVersion, "7");
+  assert.deepEqual(summary.examples, cli.manifest.commands.lookup.examples);
 
   const inputNext = summary.next.find((next) => next.target === "input");
   assert.ok(inputNext);

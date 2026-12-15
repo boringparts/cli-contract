@@ -51,15 +51,26 @@ const contract = define({
 const summary: ContractQueryResult = queryCliContract(contract, { path: [] });
 if (summary.kind === "summary") {
   const publicSummary: ContractSummaryQuery = summary;
+  const schemaVersion: "7" = publicSummary.schemaVersion;
   const nextArgv: readonly string[] = publicSummary.next[0]!.argv;
   const exampleArgv: readonly string[] = publicSummary.examples[0]!.argv;
+  const exampleOutputMode: string | undefined =
+    publicSummary.examples[0]!.outputMode;
   const defaultMode: string = publicSummary.outputs.default;
+  void schemaVersion;
   void nextArgv;
   void exampleArgv;
+  void exampleOutputMode;
   void defaultMode;
 
+  // @ts-expect-error Discovery schemaVersion is now "7", not "6".
+  const legacySchemaVersion: "6" = publicSummary.schemaVersion;
+  // @ts-expect-error Discovery examples no longer expose the removed shell field.
+  const legacyExampleShell: unknown = publicSummary.examples[0]!.shell;
   // @ts-expect-error A directory's children do not belong to the command summary.
   const invalidChildren: unknown = publicSummary.children;
+  void legacySchemaVersion;
+  void legacyExampleShell;
   void invalidChildren;
 }
 
@@ -68,7 +79,9 @@ const success = queryCliContract(contract, {
   target: "success:json",
 });
 if (success.kind === "success") {
+  const schemaVersion: "7" = success.schemaVersion;
   const mode: string = success.mode;
+  void schemaVersion;
   void mode;
 }
 

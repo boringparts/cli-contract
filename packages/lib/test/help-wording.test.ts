@@ -871,7 +871,7 @@ void test("the command group placeholder flows through help, usage failures, and
   });
 
   assert.equal(cli.grammar.root.usage.synopsis, "tool <命令>");
-  assert.equal(cli.manifest.schemaVersion, "6");
+  assert.equal(cli.manifest.schemaVersion, "7");
   assert.ok(
     JSON.stringify(cli.manifest.usageFailure.wire).includes("tool <命令>"),
   );
