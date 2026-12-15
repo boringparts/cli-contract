@@ -58,7 +58,10 @@
       "tags": ["work:repair"]
     },
     "//#product:verify": {
-      "dependsOn": ["@cli-contract/example#build"],
+      "dependsOn": [
+        "@boringparts/cli-contract#build",
+        "@cli-contract/example#build"
+      ],
       "cache": false,
       "tags": ["quality:heavy"]
     },
