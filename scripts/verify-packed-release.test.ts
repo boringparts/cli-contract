@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import {
   copyFile,
   lstat,
@@ -13,11 +14,25 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, relative, resolve } from "node:path";
+import path, { basename, relative, resolve } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 
-import type { RuntimeMetadata } from "./runtime-metadata.ts";
-import { verifyPackedRelease } from "./verify-packed-release.ts";
+import {
+  buildIsolatedEnv,
+  installIsolatedDependencies,
+  isPathWithinDirectory,
+  prepareCommandSpawn,
+  resolvePnpmCommand,
+  resolveTscCommand,
+  runPnpmCommand,
+  type RuntimeMetadata,
+} from "./runtime-metadata.ts";
+import {
+  parseTarArchive,
+  readTarArchive,
+  verifyPackedRelease,
+} from "./verify-packed-release.ts";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
 const corePackage = "@boringparts/cli-contract";
@@ -63,6 +78,9 @@ function runRealCommand(
   args: readonly string[],
   cwd: string,
 ): string {
+  if (command === "pnpm") {
+    return runPnpmCommand(args, cwd);
+  }
   const result = spawnSync(command, args, {
     cwd,
     encoding: "utf8",
@@ -817,11 +835,17 @@ void test("propagates consumer failures for defective candidate artifacts while 
           }
           if (command === "pnpm" && args[0] === "consumer:types") {
             const tarballArg = args[args.indexOf("--tarball") + 1]!;
-            const dts = runRealCommand(
-              "tar",
-              ["-xOf", tarballArg, "package/dist/index.d.ts"],
-              cwd,
-            );
+            const dts = spawnSync(
+              process.execPath,
+              [
+                "--input-type=module",
+                "--conditions=source",
+                "-e",
+                'import { readTarArchive } from "./scripts/verify-packed-release.ts"; const a = await readTarArchive(process.argv[1]); process.stdout.write(a.get("dist/index.d.ts")?.toString("utf8") ?? "");',
+                tarballArg,
+              ],
+              { cwd: repositoryRoot, encoding: "utf8" },
+            ).stdout;
             if (!dts.includes("defineCli")) {
               throw new Error("pnpm consumer:types failed: missing defineCli");
             }
@@ -853,11 +877,17 @@ void test("propagates consumer failures for defective candidate artifacts while 
           tarballModeRecorded.push({ command, args, cwd });
           if (command === "pnpm" && args.includes("release:verify")) {
             const tarballArg = args[args.indexOf("--tarball") + 1]!;
-            const js = runRealCommand(
-              "tar",
-              ["-xOf", tarballArg, "package/dist/index.js"],
-              cwd,
-            );
+            const js = spawnSync(
+              process.execPath,
+              [
+                "--input-type=module",
+                "--conditions=source",
+                "-e",
+                'import { readTarArchive } from "./scripts/verify-packed-release.ts"; const a = await readTarArchive(process.argv[1]); process.stdout.write(a.get("dist/index.js")?.toString("utf8") ?? "");',
+                tarballArg,
+              ],
+              { cwd: repositoryRoot, encoding: "utf8" },
+            ).stdout;
             if (!js.includes("defineCli")) {
               throw new Error(
                 "pnpm release:verify failed on Node 24.0.0: defineCli export is missing",
@@ -908,4 +938,434 @@ void test("propagates consumer failures for defective candidate artifacts while 
   assert.equal(cliResult.status, 1);
   assert.match(cliResult.stderr, /exports is missing \.\/node/i);
   assert.equal((await lstat(badExportsTarball)).isFile(), true);
+});
+
+function createTarHeaderBlock(options: {
+  readonly name: string;
+  readonly size: number;
+  readonly typeflag?: string;
+  readonly prefix?: string;
+}): Buffer {
+  const header = Buffer.alloc(512, 0);
+  header.write(options.name, 0, 100, "utf8");
+  header.write("0000644\0", 100, 8, "ascii");
+  header.write("0000000\0", 108, 8, "ascii");
+  header.write("0000000\0", 116, 8, "ascii");
+  header.write(
+    `${options.size.toString(8).padStart(11, "0")}\0`,
+    124,
+    12,
+    "ascii",
+  );
+  header.write("00000000000\0", 136, 12, "ascii");
+  header.fill(0x20, 148, 156);
+  header.write(options.typeflag ?? "0", 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+  if (options.prefix !== undefined) {
+    header.write(options.prefix, 345, 155, "utf8");
+  }
+  let checksum = 0;
+  for (const byte of header) checksum += byte;
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+  return header;
+}
+
+function createTarEntryBuffers(options: {
+  readonly name: string;
+  readonly content: Buffer | string;
+  readonly typeflag?: string;
+  readonly prefix?: string;
+}): readonly Buffer[] {
+  const payload =
+    typeof options.content === "string"
+      ? Buffer.from(options.content, "utf8")
+      : options.content;
+  const paddedSize = Math.ceil(payload.length / 512) * 512;
+  const padding = Buffer.alloc(paddedSize - payload.length, 0);
+  return [
+    createTarHeaderBlock({
+      name: options.name,
+      size: payload.length,
+      ...(options.typeflag === undefined ? {} : { typeflag: options.typeflag }),
+      ...(options.prefix === undefined ? {} : { prefix: options.prefix }),
+    }),
+    payload,
+    padding,
+  ];
+}
+
+function createPaxRecord(key: string, value: string): string {
+  const body = ` ${key}=${value}\n`;
+  let totalLength = Buffer.byteLength(body, "utf8") + 1;
+  while (true) {
+    const record = `${totalLength}${body}`;
+    const byteLength = Buffer.byteLength(record, "utf8");
+    if (byteLength === totalLength) return record;
+    totalLength = byteLength;
+  }
+}
+
+function createTarArchiveBuffer(chunks: readonly Buffer[]): Buffer {
+  return Buffer.concat([...chunks, Buffer.alloc(1024, 0)]);
+}
+
+void test("isPathWithinDirectory validates POSIX, Windows, and spaced non-ASCII OS boundaries", async (t) => {
+  // POSIX path semantics
+  assert.equal(
+    isPathWithinDirectory(
+      "/tmp/pack dir",
+      "/tmp/pack dir/packages/lib.tgz",
+      path.posix,
+    ),
+    true,
+  );
+  assert.equal(
+    isPathWithinDirectory(
+      "/tmp/工作区 空间",
+      "/tmp/工作区 空间/packages/用户.tgz",
+      path.posix,
+    ),
+    true,
+  );
+  assert.equal(
+    isPathWithinDirectory("/tmp/pack", "/tmp/pack", path.posix),
+    false,
+  );
+  assert.equal(
+    isPathWithinDirectory("/tmp/pack", "/tmp/pack-sibling/lib.tgz", path.posix),
+    false,
+  );
+  assert.equal(
+    isPathWithinDirectory(
+      "/tmp/pack",
+      "/tmp/pack/../other/lib.tgz",
+      path.posix,
+    ),
+    false,
+  );
+
+  // Windows path semantics (drive letters, spaces, non-ASCII, cross-drive, sibling escape)
+  assert.equal(
+    isPathWithinDirectory(
+      "C:\\Users\\开发者 名\\pack dir",
+      "C:\\Users\\开发者 名\\pack dir\\packages\\lib.tgz",
+      path.win32,
+    ),
+    true,
+  );
+  assert.equal(
+    isPathWithinDirectory(
+      "c:\\Users\\dev\\pack",
+      "C:\\Users\\dev\\pack\\packages\\lib.tgz",
+      path.win32,
+    ),
+    true,
+  );
+  assert.equal(
+    isPathWithinDirectory(
+      "C:\\Users\\dev\\pack",
+      "D:\\Users\\dev\\pack\\packages\\lib.tgz",
+      path.win32,
+    ),
+    false,
+  );
+  assert.equal(
+    isPathWithinDirectory(
+      "C:\\Users\\dev\\pack",
+      "C:\\Users\\dev\\pack-sibling\\lib.tgz",
+      path.win32,
+    ),
+    false,
+  );
+  assert.equal(
+    isPathWithinDirectory(
+      "C:\\Users\\dev\\pack",
+      "C:\\Users\\dev\\pack\\..\\outside.tgz",
+      path.win32,
+    ),
+    false,
+  );
+  assert.equal(
+    isPathWithinDirectory(
+      "\\\\server\\share\\pack",
+      "\\\\server\\other\\pack\\lib.tgz",
+      path.win32,
+    ),
+    false,
+  );
+
+  // Real native OS temp directory with spaces and non-ASCII characters
+  const nativeRoot = await mkdtemp(
+    resolve(tmpdir(), "path boundary 边界 测试 "),
+  );
+  t.after(async () => {
+    await rm(nativeRoot, { recursive: true, force: true });
+  });
+  const allowedDir = resolve(nativeRoot, "pack 目标");
+  const siblingDir = resolve(nativeRoot, "pack 目标-sibling");
+  await mkdir(resolve(allowedDir, "sub dir"), { recursive: true });
+  await mkdir(siblingDir, { recursive: true });
+  assert.equal(
+    isPathWithinDirectory(
+      allowedDir,
+      resolve(allowedDir, "sub dir", "pkg.tgz"),
+    ),
+    true,
+  );
+  assert.equal(
+    isPathWithinDirectory(allowedDir, resolve(siblingDir, "pkg.tgz")),
+    false,
+  );
+});
+
+void test("cross-platform command resolution handles pnpm, Windows .cmd, tsc, and isolated env", async (t) => {
+  const scratchRoot = await mkdtemp(resolve(tmpdir(), "cmd resolve 路径 "));
+  t.after(async () => {
+    await rm(scratchRoot, { recursive: true, force: true });
+  });
+
+  const binDir = resolve(scratchRoot, "bin dir");
+  await mkdir(binDir, { recursive: true });
+  const pnpmCjs = resolve(binDir, "pnpm.cjs");
+  writeFileSync(pnpmCjs, "// pnpm cjs\n", "utf8");
+  const pnpmCmd = resolve(binDir, "pnpm.cmd");
+  writeFileSync(pnpmCmd, "@echo off\r\n", "utf8");
+  const pnpmExe = resolve(binDir, "pnpm.exe");
+  writeFileSync(pnpmExe, "", "utf8");
+  const posixPnpm = resolve(binDir, "pnpm");
+  writeFileSync(posixPnpm, "#!/bin/sh\nexit 0\n", "utf8");
+  chmodSync(posixPnpm, 0o755);
+
+  assert.deepEqual(
+    resolvePnpmCommand({
+      platform: "win32",
+      env: { npm_execpath: pnpmCjs },
+      execPath: "C:\\Program Files\\nodejs\\node.exe",
+    }),
+    ["C:\\Program Files\\nodejs\\node.exe", pnpmCjs],
+  );
+  assert.deepEqual(
+    resolvePnpmCommand({
+      platform: "win32",
+      env: { Path: `"${binDir}"`, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+    }),
+    [pnpmExe],
+  );
+  assert.deepEqual(
+    resolvePnpmCommand({
+      platform: "win32",
+      env: { Path: binDir, PATHEXT: ".CMD" },
+    }),
+    [pnpmCmd],
+  );
+  assert.deepEqual(
+    resolvePnpmCommand({
+      platform: "linux",
+      env: { PATH: binDir },
+    }),
+    [posixPnpm],
+  );
+
+  const cmdSpawn = prepareCommandSpawn(
+    [pnpmCmd],
+    [
+      "--filter",
+      "@boringparts/cli-contract",
+      "pack",
+      "--pack-destination",
+      scratchRoot,
+    ],
+    { platform: "win32", env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" } },
+  );
+  assert.equal(cmdSpawn.file, "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(cmdSpawn.shell, false);
+  assert.equal(cmdSpawn.windowsVerbatimArguments, true);
+  assert.deepEqual(cmdSpawn.args.slice(0, 3), ["/d", "/s", "/c"]);
+
+  const projectDir = resolve(scratchRoot, "consumer 项目");
+  const tsBinDir = resolve(projectDir, "node_modules/typescript/bin");
+  mkdirSync(tsBinDir, { recursive: true });
+  writeFileSync(
+    resolve(projectDir, "package.json"),
+    JSON.stringify({ name: "consumer", private: true }),
+  );
+  writeFileSync(
+    resolve(projectDir, "node_modules/typescript/package.json"),
+    JSON.stringify({
+      name: "typescript",
+      version: "7.0.2",
+      exports: { "./package.json": "./package.json" },
+      bin: { tsc: "./bin/tsc" },
+    }),
+  );
+  const tscEntry = resolve(tsBinDir, "tsc");
+  writeFileSync(tscEntry, "// tsc\n", "utf8");
+  assert.deepEqual(resolveTscCommand(projectDir, "/custom/node"), [
+    "/custom/node",
+    tscEntry,
+  ]);
+
+  const aliasDir = resolve(scratchRoot, "alias 项目");
+  const ts7BinDir = resolve(aliasDir, "node_modules/typescript-7/bin");
+  mkdirSync(ts7BinDir, { recursive: true });
+  writeFileSync(
+    resolve(aliasDir, "package.json"),
+    JSON.stringify({ name: "alias", private: true }),
+  );
+  writeFileSync(
+    resolve(aliasDir, "node_modules/typescript-7/package.json"),
+    JSON.stringify({
+      name: "typescript",
+      version: "7.0.2",
+      exports: { "./package.json": "./package.json" },
+      bin: { tsc: "./bin/tsc" },
+    }),
+  );
+  const ts7Entry = resolve(ts7BinDir, "tsc");
+  writeFileSync(ts7Entry, "// tsc\n", "utf8");
+  assert.deepEqual(resolveTscCommand(aliasDir, "/custom/node"), [
+    "/custom/node",
+    ts7Entry,
+  ]);
+
+  const isolated = buildIsolatedEnv({
+    Path: "C:\\Windows\\System32",
+    NODE_PATH: "/workspace/node_modules/.pnpm/node_modules",
+    PNPM_PACKAGE_NAME: "cli-contract",
+    INIT_CWD: "/workspace",
+    npm_execpath: "/usr/local/bin/pnpm",
+    npm_package_name: "cli-contract",
+    HOME: "/home/dev",
+  });
+  assert.equal(isolated.Path, "C:\\Windows\\System32");
+  assert.equal(Object.hasOwn(isolated, "PATH"), false);
+  assert.equal(Object.hasOwn(isolated, "NODE_PATH"), false);
+  assert.equal(Object.hasOwn(isolated, "PNPM_PACKAGE_NAME"), false);
+  assert.equal(Object.hasOwn(isolated, "INIT_CWD"), false);
+  assert.equal(Object.hasOwn(isolated, "npm_execpath"), false);
+  assert.equal(Object.hasOwn(isolated, "npm_package_name"), false);
+  assert.equal(isolated.HOME, "/home/dev");
+});
+
+void test("installIsolatedDependencies tries --offline first and falls back to --prefer-offline only on failure", () => {
+  const calls: string[][] = [];
+  installIsolatedDependencies("/tmp/fake-project", (args) => {
+    calls.push([...args]);
+    return { status: 0, stdout: "", stderr: "", error: undefined };
+  });
+  assert.deepEqual(calls, [["install", "--ignore-scripts", "--offline"]]);
+
+  const fallbackCalls: string[][] = [];
+  installIsolatedDependencies("/tmp/fake-project", (args) => {
+    fallbackCalls.push([...args]);
+    if (args.includes("--offline")) {
+      return {
+        status: 1,
+        stdout: "",
+        stderr: "Offline Node.js resolution is not supported",
+        error: undefined,
+      };
+    }
+    return { status: 0, stdout: "", stderr: "", error: undefined };
+  });
+  assert.deepEqual(fallbackCalls, [
+    ["install", "--ignore-scripts", "--offline"],
+    ["install", "--ignore-scripts", "--prefer-offline"],
+  ]);
+
+  assert.throws(
+    () =>
+      installIsolatedDependencies("/tmp/fake-project", () => ({
+        status: 1,
+        stdout: "",
+        stderr: "ETIMEDOUT",
+        error: undefined,
+      })),
+    /ETIMEDOUT/,
+  );
+});
+
+void test("parseTarArchive and readTarArchive preserve exact LF/CRLF bytes, support ustar prefix and PAX, and reject escapes", async (t) => {
+  const scratchRoot = await mkdtemp(resolve(tmpdir(), "tar parser 路径 "));
+  t.after(async () => {
+    await rm(scratchRoot, { recursive: true, force: true });
+  });
+
+  const paxRecord = createPaxRecord(
+    "path",
+    "package/dist/very/deep/nested/pax-entry.js",
+  );
+  const tarBuf = createTarArchiveBuffer([
+    ...createTarEntryBuffers({
+      name: "pax_global_header",
+      typeflag: "g",
+      content: createPaxRecord("comment", "commit-sha"),
+    }),
+    ...createTarEntryBuffers({
+      name: "package/package.json",
+      content: '{"name":"@boringparts/cli-contract"}\n',
+    }),
+    ...createTarEntryBuffers({
+      name: "dist/crlf-preserved.txt",
+      prefix: "package",
+      content: "line1\r\nline2\n",
+    }),
+    ...createTarEntryBuffers({
+      name: "PaxHeader/entry",
+      typeflag: "x",
+      content: paxRecord,
+    }),
+    ...createTarEntryBuffers({
+      name: "package/truncated",
+      content: "export const ok = true;\n",
+    }),
+  ]);
+
+  const parsed = parseTarArchive(tarBuf, "memory.tgz");
+  assert.deepEqual(
+    [...parsed.keys()],
+    [
+      "package.json",
+      "dist/crlf-preserved.txt",
+      "dist/very/deep/nested/pax-entry.js",
+    ],
+  );
+  assert.equal(
+    parsed.get("package.json")?.toString("utf8"),
+    '{"name":"@boringparts/cli-contract"}\n',
+  );
+  assert.equal(
+    parsed.get("dist/crlf-preserved.txt")?.toString("utf8"),
+    "line1\r\nline2\n",
+  );
+  assert.equal(
+    parsed.get("dist/very/deep/nested/pax-entry.js")?.toString("utf8"),
+    "export const ok = true;\n",
+  );
+
+  const tgzPath = resolve(scratchRoot, "archive 测试.tgz");
+  await writeFile(tgzPath, gzipSync(tarBuf));
+  const fromFile = await readTarArchive(tgzPath);
+  assert.deepEqual([...fromFile.keys()], [...parsed.keys()]);
+
+  // Reject unsafe or malformed archive entries
+  for (const badChunks of [
+    createTarEntryBuffers({ name: "outside/file.txt", content: "x\n" }),
+    createTarEntryBuffers({ name: "package/../escape.js", content: "x\n" }),
+    createTarEntryBuffers({ name: "package\\dist\\win.js", content: "x\n" }),
+    createTarEntryBuffers({
+      name: "package/dist/link.js",
+      typeflag: "2",
+      content: "",
+    }),
+    [
+      ...createTarEntryBuffers({ name: "package/package.json", content: "{}" }),
+      ...createTarEntryBuffers({ name: "package/package.json", content: "{}" }),
+    ],
+  ]) {
+    assert.throws(() =>
+      parseTarArchive(createTarArchiveBuffer(badChunks), "bad.tgz"),
+    );
+  }
 });

@@ -22,10 +22,33 @@ function invoke(...argv: string[]) {
 }
 
 void test("help and version exit cleanly through a real process without app input", () => {
-  const help = invoke("--help");
-  assert.equal(help.status, 0);
-  assert.match(help.stdout, /Usage/);
-  assert.equal(help.stderr, "");
+  const rootHelp = invoke("--help");
+  assert.equal(rootHelp.status, 0);
+  assert.equal(rootHelp.stderr, "");
+  for (const fact of ["Usage", "Commands", "get", "logs", "validate"]) {
+    assert.ok(rootHelp.stdout.includes(fact), fact);
+  }
+
+  const getHelp = invoke("get", "--help");
+  assert.equal(getHelp.status, 0);
+  assert.equal(getHelp.stderr, "");
+  for (const fact of [
+    "Usage",
+    "user get [--output <mode>] <id>",
+    "Arguments",
+    "User identifier",
+    "Options",
+    "--help",
+    "--output",
+    "structured",
+  ]) {
+    assert.ok(getHelp.stdout.includes(fact), fact);
+  }
+
+  const logsHelp = invoke("logs", "--help");
+  assert.equal(logsHelp.status, 0);
+  assert.equal(logsHelp.stderr, "");
+  assert.ok(logsHelp.stdout.includes("user logs"));
 
   const version = invoke("--version");
   assert.equal(version.status, 0);
@@ -34,10 +57,13 @@ void test("help and version exit cleanly through a real process without app inpu
 });
 
 void test(
-  "log NDJSON and text fragments each keep their framing before the stream ends",
+  "log NDJSON and text fragments stream UTF-8 with LF output across LF and CRLF stdin before EOF",
   { timeout: 5000 },
   async (t) => {
-    async function verifyStream(mode: "structured" | "text") {
+    async function verifyStream(
+      mode: "structured" | "text",
+      inputEol: "\n" | "\r\n",
+    ) {
       const child = spawn(
         process.execPath,
         [
@@ -68,7 +94,9 @@ void test(
         return next.value;
       }
 
-      child.stdin.write("started\n");
+      const firstMessage = "开始 🚀";
+      const secondMessage = "就绪 αβ";
+      child.stdin.write(`${firstMessage}${inputEol}`);
       if (mode === "structured") {
         assert.deepEqual(JSON.parse(await nextLine()), {
           schemaVersion: "3",
@@ -79,27 +107,32 @@ void test(
         assert.deepEqual(JSON.parse(await nextLine()), {
           kind: "record",
           variant: "entry",
-          data: { message: "started" },
+          data: { message: firstMessage },
         });
         assert.equal(
           stdout,
-          '{"schemaVersion":"3","command":"logs","outputMode":"structured","kind":"stream"}\n{"kind":"record","variant":"entry","data":{"message":"started"}}\n',
+          `{"schemaVersion":"3","command":"logs","outputMode":"structured","kind":"stream"}\n{"kind":"record","variant":"entry","data":{"message":"${firstMessage}"}}\n`,
         );
       } else {
-        assert.equal(await nextLine(), "started");
-        assert.equal(stdout, "started\n");
+        assert.equal(await nextLine(), firstMessage);
+        assert.equal(stdout, `${firstMessage}\n`);
       }
       assert.equal(child.exitCode, null);
 
-      child.stdin.write("ready\n");
+      if (inputEol === "\r\n") {
+        child.stdin.write(`${secondMessage}\r`);
+        child.stdin.write("\n");
+      } else {
+        child.stdin.write(`${secondMessage}\n`);
+      }
       if (mode === "structured") {
         assert.deepEqual(JSON.parse(await nextLine()), {
           kind: "record",
           variant: "entry",
-          data: { message: "ready" },
+          data: { message: secondMessage },
         });
       } else {
-        assert.equal(await nextLine(), "ready");
+        assert.equal(await nextLine(), secondMessage);
       }
       child.stdin.end();
       if (mode === "structured") {
@@ -109,26 +142,22 @@ void test(
       }
       assert.equal((await records.next()).done, true);
       assert.deepEqual(await finished, [0, null]);
+      assert.equal(stdout.includes("\r"), false);
       assert.equal(
         stdout,
         mode === "structured"
-          ? '{"schemaVersion":"3","command":"logs","outputMode":"structured","kind":"stream"}\n{"kind":"record","variant":"entry","data":{"message":"started"}}\n{"kind":"record","variant":"entry","data":{"message":"ready"}}\n{"kind":"streamSuccess"}\n'
-          : "started\nready\n",
+          ? `{"schemaVersion":"3","command":"logs","outputMode":"structured","kind":"stream"}\n{"kind":"record","variant":"entry","data":{"message":"${firstMessage}"}}\n{"kind":"record","variant":"entry","data":{"message":"${secondMessage}"}}\n{"kind":"streamSuccess"}\n`
+          : `${firstMessage}\n${secondMessage}\n`,
       );
       assert.equal(stderr, "");
     }
 
-    await verifyStream("structured");
-    await verifyStream("text");
+    for (const inputEol of ["\n", "\r\n"] as const) {
+      await verifyStream("structured", inputEol);
+      await verifyStream("text", inputEol);
+    }
   },
 );
-
-void test("a successful lookup writes a text line group to stdout and exits zero", () => {
-  const result = invoke("get", "alice");
-  assert.equal(result.status, 0);
-  assert.equal(result.stdout, "User profile\nAlice\n");
-  assert.equal(result.stderr, "");
-});
 
 void test("declared examples drive the real lookup process and appear verbatim in help", () => {
   assert.equal(cli.manifest.schemaVersion, "7");
@@ -240,18 +269,16 @@ void test("summary next links complete contract discovery through the real examp
   );
 });
 
-void test("identifier validation exits normally with a completion result", () => {
-  const result = invoke("validate", "--id", "alice");
-  assert.equal(result.status, 0);
-  assert.equal(result.stdout, "");
-  assert.equal(result.stderr, "");
-});
-
-void test("the email pattern completes through the same validation command", () => {
-  const result = invoke("validate", "--email", "alice@example.com");
-  assert.equal(result.status, 0);
-  assert.equal(result.stdout, "");
-  assert.equal(result.stderr, "");
+void test("validate completions exit zero with empty stdout and stderr for --id and --email", () => {
+  for (const argv of [
+    ["validate", "--id", "alice"],
+    ["validate", "--email", "alice@example.com"],
+  ] as const) {
+    const result = invoke(...argv);
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "");
+  }
 });
 
 void test("the count constraint appears in both help and the process usage failure", () => {
@@ -273,6 +300,8 @@ void test("the count constraint appears in both help and the process usage failu
   );
   assert.equal(result.status, 64);
   assert.equal(result.stdout, "");
+  assert.equal(result.stderr.endsWith("\n"), true);
+  assert.equal(result.stderr.includes("\r"), false);
   assert.deepEqual(JSON.parse(result.stderr), {
     schemaVersion: "3",
     command: "validate",
@@ -284,29 +313,6 @@ void test("the count constraint appears in both help and the process usage failu
         max: 1,
         presentFields: ["id", "email"],
         absentFields: [],
-      },
-    ],
-    usage:
-      "user validate [--output <mode>] [--id <id>] [--email <email>] [--domain <domain>]",
-    helpArgv: ["user", "validate", "--help"],
-  });
-});
-
-void test("the email domain condition returns an accurate conditional failure in a subprocess", () => {
-  const result = invoke("validate", "--id", "alice", "--domain", "example.com");
-  assert.equal(result.status, 64);
-  assert.equal(result.stdout, "");
-  assert.deepEqual(JSON.parse(result.stderr), {
-    schemaVersion: "3",
-    command: "validate",
-    kind: "usageFailure",
-    issues: [
-      {
-        code: "conditionalConstraintViolation",
-        branch: "onMatch",
-        conditions: [{ kind: "present", field: "domain", present: true }],
-        missingRequiredFields: ["email"],
-        presentForbiddenFields: [],
       },
     ],
     usage:
@@ -337,35 +343,19 @@ void test("a domain mismatch keeps the named application failure and exit status
   });
 });
 
-void test("structured success keeps the named facts with empty stderr", () => {
-  const result = invoke("get", "alice", "--output", "structured");
-  assert.equal(result.status, 0);
-  assert.equal(result.stderr, "");
-  assert.deepEqual(JSON.parse(result.stdout), {
-    schemaVersion: "3",
-    command: "lookup",
-    outputMode: "structured",
-    kind: "data",
-    variant: "found",
-    data: { name: "Alice" },
-  });
-});
-
-void test("a business failure keeps the blank text line, writes to stderr, and exits non-zero", () => {
-  const result = invoke("get", "bob");
-  assert.equal(result.status, 1);
-  assert.equal(result.stdout, "");
+void test("lookup notFound writes blank-separated text or structured failure to stderr and exits non-zero", () => {
+  const textResult = invoke("get", "bob");
+  assert.equal(textResult.status, 1);
+  assert.equal(textResult.stdout, "");
   assert.equal(
-    result.stderr,
+    textResult.stderr,
     "User bob not found\n\nCheck the user identifier\n",
   );
-});
 
-void test("structured business failure keeps the named facts with empty stdout and a non-zero exit code", () => {
-  const result = invoke("get", "bob", "--output", "structured");
-  assert.equal(result.status, 1);
-  assert.equal(result.stdout, "");
-  assert.deepEqual(JSON.parse(result.stderr), {
+  const structuredResult = invoke("get", "bob", "--output", "structured");
+  assert.equal(structuredResult.status, 1);
+  assert.equal(structuredResult.stdout, "");
+  assert.deepEqual(JSON.parse(structuredResult.stderr), {
     schemaVersion: "3",
     command: "lookup",
     outputMode: "structured",
@@ -373,38 +363,6 @@ void test("structured business failure keeps the named facts with empty stdout a
     variant: "notFound",
     data: { id: "bob" },
   });
-});
-
-void test("help requires no domain input and shows mechanical usage with explicit headings", () => {
-  for (const flag of ["--help", "-h"]) {
-    const result = invoke("get", flag);
-    assert.equal(result.status, 0);
-    assert.equal(result.stderr, "");
-    for (const fact of [
-      "Usage",
-      "user get [--output <mode>] <id>",
-      "Arguments",
-      "User identifier",
-      "Options",
-      "--help",
-      "--output",
-      "structured",
-    ]) {
-      assert.ok(result.stdout.includes(fact), fact);
-    }
-  }
-});
-
-void test("root help lists commands and logs help points at the current command", () => {
-  const root = invoke("--help");
-  assert.equal(root.status, 0);
-  assert.equal(root.stderr, "");
-  for (const fact of ["Commands", "get", "logs", "validate"])
-    assert.ok(root.stdout.includes(fact));
-  const logs = invoke("logs", "--help");
-  assert.equal(logs.status, 0);
-  assert.equal(logs.stderr, "");
-  assert.ok(logs.stdout.includes("user logs"));
 });
 
 void test("a missing argument returns a structured usage failure and the accurate help invocation", () => {

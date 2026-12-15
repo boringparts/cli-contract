@@ -1,22 +1,18 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { release as osRelease, tmpdir } from "node:os";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import path, { basename, resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
 
 import {
+  executePreparedCommand,
+  isPathWithinDirectory,
   isRecord,
   parseJsonObject,
   readRuntimeMetadata,
   requiredRecord,
   requiredString,
+  runPnpmCommand,
   type RuntimeMetadata,
 } from "./runtime-metadata.ts";
 
@@ -342,7 +338,7 @@ async function readPackedRelease(
     throw new Error(`Changesets did not record a tarball for ${release.name}`);
   }
   const tarball = resolve(packDirectory, release.tarball.path);
-  if (!isWithinDirectory(packDirectory, tarball)) {
+  if (!isPathWithinDirectory(packDirectory, tarball)) {
     throw new Error(
       `Changesets tarball path escapes the pack-dir: ${release.name}`,
     );
@@ -483,14 +479,17 @@ async function inspectTarball(
   expectedLicense: string,
   expectedEnginesNode: string,
 ): Promise<string> {
-  const entries = tarEntries(tarball);
+  const archive = await readTarArchive(tarball);
+  const entries = [...archive.keys()];
   verifyArchiveContents(entries, tarball);
-  const manifest = parseManifest(readTarText(tarball, "package/package.json"));
+  const manifest = parseManifest(
+    readArchiveText(archive, "package.json", tarball),
+  );
   verifyManifestMetadata(manifest, expectedName, expectedEnginesNode);
   verifyManifestTargets(manifest, entries);
   const version = requiredString(manifest, "version", "artifact package.json");
-  verifyPublicSourceLinks(tarball, version, manifest, entries);
-  const readme = readTarText(tarball, "package/README.md");
+  verifyPublicSourceLinks(archive, tarball, version, manifest, entries);
+  const readme = readArchiveText(archive, "README.md", tarball);
   if (
     readme.trim().length === 0 ||
     !readme.includes("https://github.com/boringparts/cli-contract") ||
@@ -502,7 +501,7 @@ async function inspectTarball(
       `Artifact README.md is missing repository or example links: ${tarball}`,
     );
   }
-  const license = readTarText(tarball, "package/LICENSE");
+  const license = readArchiveText(archive, "LICENSE", tarball);
   if (license !== expectedLicense) {
     throw new Error(
       `Artifact LICENSE does not match the repository license: ${tarball}`,
@@ -520,6 +519,7 @@ async function inspectTarball(
 }
 
 function verifyPublicSourceLinks(
+  archive: ReadonlyMap<string, Buffer>,
   tarball: string,
   version: string,
   manifest: Readonly<Record<string, unknown>>,
@@ -540,7 +540,7 @@ function verifyPublicSourceLinks(
     if (!entries.includes(entry)) {
       throw new Error(`Artifact is missing public entry ${target}`);
     }
-    if (!readTarText(tarball, `package/${entry}`).includes(expected)) {
+    if (!readArchiveText(archive, entry, tarball).includes(expected)) {
       throw new Error(
         `Example link in artifact entry ${target} does not point to the matching source tag ${sourceTag}`,
       );
@@ -548,24 +548,201 @@ function verifyPublicSourceLinks(
   }
 }
 
-function tarEntries(tarball: string): readonly string[] {
-  const entries = runCommand(
-    "tar",
-    ["-tzf", basename(tarball)],
-    dirname(tarball),
-  )
-    .split(/\r?\n/)
-    .filter((entry) => entry.length > 0)
-    .map((entry) => {
-      if (!entry.startsWith("package/")) {
-        throw new Error(`tgz contains a path outside package/: ${entry}`);
-      }
-      return entry.slice("package/".length);
-    });
-  if (new Set(entries).size !== entries.length) {
-    throw new Error(`tgz contains duplicate paths: ${tarball}`);
+function readNullTerminatedUtf8(bytes: Buffer): string {
+  const terminator = bytes.indexOf(0);
+  const slice = terminator === -1 ? bytes : bytes.subarray(0, terminator);
+  return slice.toString("utf8");
+}
+
+function verifyTarHeaderChecksum(header: Buffer, label: string): void {
+  const rawChecksum = readNullTerminatedUtf8(header.subarray(148, 156)).trim();
+  if (!/^[0-7]+$/.test(rawChecksum)) {
+    throw new Error(`Invalid tar header checksum in ${label}`);
   }
+  const expected = Number.parseInt(rawChecksum, 8);
+  let actual = 0;
+  for (let index = 0; index < 512; index++) {
+    actual += index >= 148 && index < 156 ? 0x20 : (header[index] ?? 0);
+  }
+  if (actual !== expected) {
+    throw new Error(
+      `Corrupt tar header checksum in ${label}: expected ${expected}, got ${actual}`,
+    );
+  }
+}
+
+function parsePaxHeaders(
+  content: Buffer,
+  label: string,
+): {
+  readonly path?: string;
+  readonly size?: number;
+} {
+  let offset = 0;
+  let paxPath: string | undefined;
+  let paxSize: number | undefined;
+  while (offset < content.length) {
+    const space = content.indexOf(0x20, offset);
+    if (space === -1) {
+      throw new Error(`Malformed PAX record in ${label}`);
+    }
+    const recordBytes = Number.parseInt(
+      content.subarray(offset, space).toString("ascii"),
+      10,
+    );
+    if (
+      !Number.isFinite(recordBytes) ||
+      recordBytes <= 0 ||
+      offset + recordBytes > content.length
+    ) {
+      throw new Error(`Invalid PAX record length in ${label}`);
+    }
+    const record = content
+      .subarray(space + 1, offset + recordBytes)
+      .toString("utf8");
+    if (!record.endsWith("\n")) {
+      throw new Error(`Unterminated PAX record in ${label}`);
+    }
+    const body = record.slice(0, -1);
+    const equals = body.indexOf("=");
+    if (equals !== -1) {
+      const key = body.slice(0, equals);
+      const value = body.slice(equals + 1);
+      if (key === "path") paxPath = value;
+      if (key === "size") {
+        const parsedSize = Number.parseInt(value, 10);
+        if (!Number.isFinite(parsedSize) || parsedSize < 0) {
+          throw new Error(`Invalid PAX size in ${label}: ${value}`);
+        }
+        paxSize = parsedSize;
+      }
+    }
+    offset += recordBytes;
+  }
+  return {
+    ...(paxPath === undefined ? {} : { path: paxPath }),
+    ...(paxSize === undefined ? {} : { size: paxSize }),
+  };
+}
+
+/**
+ * Parses an uncompressed POSIX `ustar`/PAX tar buffer into relative `package/`
+ * entries while preserving raw file bytes and line endings across all platforms.
+ */
+export function parseTarArchive(
+  tarBytes: Buffer,
+  label = "tar archive",
+): ReadonlyMap<string, Buffer> {
+  if (tarBytes.length === 0 || tarBytes.length % 512 !== 0) {
+    throw new Error(`Invalid tar archive size in ${label}`);
+  }
+  const entries = new Map<string, Buffer>();
+  let offset = 0;
+  let nextPaxPath: string | undefined;
+  let nextPaxSize: number | undefined;
+  let nextGnuLongPath: string | undefined;
+
+  while (offset + 512 <= tarBytes.length) {
+    const header = tarBytes.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    verifyTarHeaderChecksum(header, label);
+
+    const rawName = readNullTerminatedUtf8(header.subarray(0, 100));
+    const rawPrefix = readNullTerminatedUtf8(header.subarray(345, 500));
+    const rawSize = readNullTerminatedUtf8(header.subarray(124, 136)).trim();
+    const headerSize = rawSize === "" ? 0 : Number.parseInt(rawSize, 8);
+    if (!Number.isFinite(headerSize) || headerSize < 0) {
+      throw new Error(`Invalid tar entry size in ${label}: ${rawSize}`);
+    }
+    const size = nextPaxSize ?? headerSize;
+    const typeByte = header[156] ?? 0;
+    const typeflag = typeByte === 0 ? "0" : String.fromCharCode(typeByte);
+    const contentStart = offset + 512;
+    const contentEnd = contentStart + size;
+    const blockEnd = contentStart + Math.ceil(size / 512) * 512;
+    if (blockEnd > tarBytes.length) {
+      throw new Error(`Truncated tar entry in ${label}: ${rawName}`);
+    }
+    const content = tarBytes.subarray(contentStart, contentEnd);
+    offset = blockEnd;
+
+    if (typeflag === "g") {
+      nextPaxPath = undefined;
+      nextPaxSize = undefined;
+      nextGnuLongPath = undefined;
+      continue;
+    }
+    if (typeflag === "x") {
+      const pax = parsePaxHeaders(content, label);
+      nextPaxPath = pax.path;
+      nextPaxSize = pax.size;
+      continue;
+    }
+    if (typeflag === "L") {
+      nextGnuLongPath = readNullTerminatedUtf8(content);
+      continue;
+    }
+
+    const rawPath = rawPrefix.length > 0 ? `${rawPrefix}/${rawName}` : rawName;
+    const entryPath = nextPaxPath ?? nextGnuLongPath ?? rawPath;
+    nextPaxPath = undefined;
+    nextPaxSize = undefined;
+    nextGnuLongPath = undefined;
+
+    if (typeflag !== "0") {
+      throw new Error(
+        `tgz contains unsupported non-file entry (${typeflag}): ${entryPath}`,
+      );
+    }
+    if (entryPath.includes("\0") || entryPath.includes("\\")) {
+      throw new Error(`tgz contains an invalid path: ${entryPath}`);
+    }
+    if (!entryPath.startsWith("package/")) {
+      throw new Error(`tgz contains a path outside package/: ${entryPath}`);
+    }
+    const relativeEntry = entryPath.slice("package/".length);
+    if (
+      relativeEntry === "" ||
+      relativeEntry.startsWith("/") ||
+      path.posix.normalize(relativeEntry) !== relativeEntry ||
+      !isPathWithinDirectory(
+        "/package",
+        `/package/${relativeEntry}`,
+        path.posix,
+      )
+    ) {
+      throw new Error(`tgz contains an invalid path: ${relativeEntry}`);
+    }
+    if (entries.has(relativeEntry)) {
+      throw new Error(`tgz contains duplicate paths: ${label}`);
+    }
+    entries.set(relativeEntry, Buffer.from(content));
+  }
+
   return entries;
+}
+
+/**
+ * Reads and decompresses a `.tgz` package archive in pure Node.js without invoking external `tar`.
+ */
+export async function readTarArchive(
+  tarball: string,
+): Promise<ReadonlyMap<string, Buffer>> {
+  const compressed = await readFile(tarball);
+  const tarBytes = gunzipSync(compressed);
+  return parseTarArchive(tarBytes, tarball);
+}
+
+function readArchiveText(
+  archive: ReadonlyMap<string, Buffer>,
+  entry: string,
+  tarball: string,
+): string {
+  const bytes = archive.get(entry);
+  if (bytes === undefined) {
+    throw new Error(`Artifact is missing ${entry}: ${tarball}`);
+  }
+  return bytes.toString("utf8");
 }
 
 function verifyArchiveContents(
@@ -603,7 +780,7 @@ function isDeniedArchivePath(entry: string): boolean {
   const segments = lower.split("/");
   return (
     lower.endsWith(".map") ||
-    basename(lower).startsWith("readme") ||
+    path.posix.basename(lower).startsWith("readme") ||
     segments.some((segment) =>
       [
         "src",
@@ -827,40 +1004,22 @@ function isStableVersion(value: string): boolean {
   return /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(value);
 }
 
-function readTarText(tarball: string, entry: string): string {
-  return runCommand(
-    "tar",
-    ["-xOf", basename(tarball), entry],
-    dirname(tarball),
-  );
-}
-
-function isWithinDirectory(directory: string, path: string): boolean {
-  const fromDirectory = relative(directory, path);
-  return (
-    fromDirectory !== "" &&
-    !isAbsolute(fromDirectory) &&
-    !fromDirectory.startsWith(`..${sep}`) &&
-    fromDirectory !== ".."
-  );
-}
-
 function runCommand(
   command: string,
   args: readonly string[],
   cwd: string,
 ): string {
-  const result = spawnSync(command, args, {
-    cwd,
-    encoding: "utf8",
-  });
-  if (result.error !== undefined) throw result.error;
-  if (result.status !== 0) {
+  if (command === "pnpm") {
+    return runPnpmCommand(args, cwd);
+  }
+  const output = executePreparedCommand([command], args, cwd);
+  if (output.error !== undefined) throw output.error;
+  if (output.status !== 0) {
     throw new Error(
-      `${basename(command)} ${args.join(" ")} failed (${result.status ?? "unknown status"})\n${result.stderr}\n${result.stdout}`,
+      `${basename(command)} ${args.join(" ")} failed (${output.status ?? "unknown status"})\n${output.stderr}\n${output.stdout}`,
     );
   }
-  return result.stdout;
+  return output.stdout;
 }
 
 if (import.meta.main) {

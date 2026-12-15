@@ -58,6 +58,11 @@
       "cache": false,
       "tags": ["quality:heavy"]
     },
+    "test:scripts": {
+      "dependsOn": ["^build"],
+      "outputs": [],
+      "tags": ["quality:light"]
+    },
     "typecheck": {
       "dependsOn": ["^build"],
       "inputs": [],
