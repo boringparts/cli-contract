@@ -6,6 +6,8 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import coreMetadata from "@boringparts/cli-contract/package.json" with { type: "json" };
 
+import { verifyInstalledExampleCommand } from "./installed-command.ts";
+
 interface Manifest {
   name: string;
   version?: string;
@@ -153,6 +155,7 @@ async function verifyExampleOnRuntime(
         runCommand("pnpm", ["run", "--silent", task], project),
       );
     }
+    await verifyInstalledExampleCommand({ project, runtimeVersion });
     if (argv) {
       const result = spawnSync(
         "pnpm",
