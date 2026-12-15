@@ -14,7 +14,10 @@ import path, { basename, dirname, join, resolve } from "node:path";
 
 import coreMetadata from "@boringparts/cli-contract/package.json" with { type: "json" };
 
-import { verifyInstalledExampleCommand } from "./installed-command.ts";
+import {
+  verifyControlledExampleShellRoundTrip,
+  verifyInstalledExampleCommand,
+} from "./installed-command.ts";
 
 export type CommandTuple = readonly [string, ...string[]];
 
@@ -209,6 +212,14 @@ async function verifyExampleOnRuntime(
       runtimeVersion,
       targetNodeExecPath: actualRuntime.execPath,
       baseEnv: isolatedEnv,
+      report: process.stdout,
+    });
+    await verifyControlledExampleShellRoundTrip({
+      project,
+      runtimeVersion,
+      targetNodeExecPath: actualRuntime.execPath,
+      baseEnv: isolatedEnv,
+      report: process.stdout,
     });
     if (argv) {
       const prepared = prepareCommandSpawn(

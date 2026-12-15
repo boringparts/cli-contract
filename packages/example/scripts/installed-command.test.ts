@@ -16,10 +16,13 @@ import { test } from "node:test";
 
 import {
   buildIsolatedEnv,
+  probePlatformRequiredShells,
   probeRequiredShell,
+  requiredShellsForPlatform,
   resolveNpmCliScript,
   resolveShellInvocation,
   verifyCommandResolution,
+  verifyControlledExampleShellRoundTrip,
   verifyInstalledExampleCommand,
   withInstalledExampleCommand,
 } from "./installed-command.ts";
@@ -68,8 +71,10 @@ const args = process.argv.slice(2);
 if (args[0] === "--help") {
   process.stdout.write("Usage\\n  user <command>\\nCommands\\n  get\\n  logs\\n  validate\\n");
 } else if (args[0] === "get" && args[1] === "--help") {
-  process.stdout.write("Usage\\n  user get [--output <mode>] <id>\\nExamples\\n  user get '--' alice\\n  user get '--output=structured' '--' alice\\n");
+  process.stdout.write("Usage\\n  user get [--output <mode>] <id>\\n\\nExamples\\n  user get '--' alice\\n  user get '--output=structured' '--' alice\\n");
 } else if (args[0] === "get" && args[1] === "--" && args[2] === "alice") {
+  process.stdout.write("User profile\\nAlice\\n");
+} else if (args[0] === "get" && args[1] === "alice") {
   process.stdout.write("User profile\\nAlice\\n");
 } else if (args[0] === "get" && args[1] === "--output=structured" && args[2] === "--" && args[3] === "alice") {
   process.stdout.write('{"schemaVersion":"3","command":"lookup","outputMode":"structured","kind":"data","variant":"found","data":{"name":"Alice"}}\\n');
@@ -562,6 +567,200 @@ void test("verifyInstalledExampleCommand validates help and business invocations
     assert.deepEqual(
       remaining.filter((entry) =>
         entry.startsWith("cli-contract-example-bin-"),
+      ),
+      [],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+void test("requiredShellsForPlatform and probePlatformRequiredShells require every platform shell without substitution", () => {
+  assert.deepEqual(requiredShellsForPlatform("linux"), ["sh", "bash"]);
+  assert.deepEqual(requiredShellsForPlatform("darwin"), ["sh", "bash", "zsh"]);
+  assert.deepEqual(requiredShellsForPlatform("win32"), ["pwsh"]);
+  assert.throws(
+    () => requiredShellsForPlatform("freebsd" as NodeJS.Platform),
+    /Unsupported platform/i,
+  );
+
+  const linuxProbed = probePlatformRequiredShells(
+    "linux",
+    {},
+    {
+      runProcess(command) {
+        if (command === "sh") {
+          return { status: 0, signal: null, stdout: "/bin/sh\n", stderr: "" };
+        }
+        return {
+          status: 0,
+          signal: null,
+          stdout: "GNU bash, version 5.2.15\n",
+          stderr: "",
+        };
+      },
+      realpath: (targetPath) =>
+        targetPath === "/bin/sh" ? "/bin/dash" : targetPath,
+    },
+  );
+  assert.deepEqual(linuxProbed, [
+    { shell: "sh", version: "/bin/sh -> /bin/dash" },
+    { shell: "bash", version: "GNU bash, version 5.2.15" },
+  ]);
+
+  assert.throws(
+    () =>
+      probePlatformRequiredShells(
+        "darwin",
+        {},
+        {
+          runProcess(command) {
+            if (command === "zsh") {
+              return {
+                status: null,
+                signal: null,
+                stdout: "",
+                stderr: "",
+                error: Object.assign(new Error("spawn zsh ENOENT"), {
+                  code: "ENOENT",
+                }),
+              };
+            }
+            return {
+              status: 0,
+              signal: null,
+              stdout: command === "sh" ? "/bin/sh\n" : "bash 5.2\n",
+              stderr: "",
+            };
+          },
+          realpath: (targetPath) => targetPath,
+        },
+      ),
+    /Required shell "zsh" is missing/i,
+  );
+
+  assert.throws(
+    () =>
+      probePlatformRequiredShells(
+        "win32",
+        {},
+        {
+          runProcess: () => ({
+            status: 0,
+            signal: null,
+            stdout: "7.5.2\r\n",
+            stderr: "",
+          }),
+        },
+      ),
+    /7\.6/,
+  );
+});
+
+void test("runInShell fails explicitly on command timeout and cleans up launcherDir", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-timeout-"));
+  let capturedLauncherDir = "";
+  const stderr = createWritableBuffer();
+  try {
+    const project = await createMinimalExampleProject(root);
+    await assert.rejects(
+      withInstalledExampleCommand(
+        {
+          project,
+          runtimeVersion: process.versions.node,
+          targetNodeExecPath: process.execPath,
+          tempRoot: root,
+          stderr: stderr.stream,
+        },
+        (launcher) => {
+          capturedLauncherDir = launcher.launcherDir;
+          const cmd =
+            launcher.platform === "win32"
+              ? "& node -e 'setTimeout(() => {}, 5000)'"
+              : "node -e 'setTimeout(() => {}, 5000)'";
+          launcher.runInShell(cmd, { timeoutMs: 150 });
+        },
+      ),
+      /ETIMEDOUT|timed out|failed executing/i,
+    );
+
+    assert.notEqual(capturedLauncherDir, "");
+    assert.equal(existsSync(capturedLauncherDir), false);
+    assert.match(stderr.output(), /targetNodeVersion=/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+void test("verifyInstalledExampleCommand detects a dropped -- even when stdout and exitCode match", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-drop-sep-"));
+  const stderr = createWritableBuffer();
+  try {
+    const project = await createMinimalExampleProject(root, {
+      mainSource: `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "--help") {
+  process.stdout.write("Usage\\n  user <command>\\nCommands\\n  get\\n  logs\\n  validate\\n");
+} else if (args[0] === "get" && args[1] === "--help") {
+  process.stdout.write("Usage\\n  user get [--output <mode>] <id>\\n\\nExamples\\n  user get alice\\n  user get '--output=structured' '--' alice\\n");
+} else if ((args[0] === "get" && args[1] === "--" && args[2] === "alice") || (args[0] === "get" && args[1] === "alice")) {
+  process.stdout.write("User profile\\nAlice\\n");
+} else if (args[0] === "get" && args[1] === "--output=structured" && args[2] === "--" && args[3] === "alice") {
+  process.stdout.write('{"schemaVersion":"3","command":"lookup","outputMode":"structured","kind":"data","variant":"found","data":{"name":"Alice"}}\\n');
+} else if (args[0] === "get" && args[1] === "--" && args[2] === "bob") {
+  process.stderr.write("User bob not found\\n\\nCheck the user identifier\\n");
+  process.exitCode = 1;
+} else if (args[0] === "get" && args[1] === "--output=structured" && args[2] === "--" && args[3] === "bob") {
+  process.stderr.write('{"schemaVersion":"3","command":"lookup","outputMode":"structured","kind":"failure","variant":"notFound","data":{"id":"bob"}}\\n');
+  process.exitCode = 1;
+} else {
+  process.exitCode = 64;
+}
+`,
+    });
+
+    await assert.rejects(
+      verifyInstalledExampleCommand({
+        project,
+        runtimeVersion: process.versions.node,
+        targetNodeExecPath: process.execPath,
+        tempRoot: root,
+        stderr: stderr.stream,
+      }),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /\["get","--","alice"\]/);
+        assert.match(error.message, /\["get","alice"\]/);
+        return true;
+      },
+    );
+    assert.match(stderr.output(), /Captured argv mismatch/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+void test("verifyControlledExampleShellRoundTrip exercises boundary and fixed-seed examples through real npm bin launchers", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-controlled-"));
+  const stderr = createWritableBuffer();
+  try {
+    const examplePackageRoot = resolve(import.meta.dirname, "..");
+    await verifyControlledExampleShellRoundTrip({
+      project: examplePackageRoot,
+      runtimeVersion: process.versions.node,
+      targetNodeExecPath: process.execPath,
+      tempRoot: root,
+      stderr: stderr.stream,
+    });
+    assert.match(stderr.output(), /Shell round-trip verified/);
+    assert.match(stderr.output(), /0x5eed0901/);
+
+    const remaining = await readdir(root);
+    assert.deepEqual(
+      remaining.filter(
+        (entry) =>
+          entry.startsWith("cli-contract-shell-probe-") ||
+          entry.startsWith("cli-contract-example-bin-"),
       ),
       [],
     );

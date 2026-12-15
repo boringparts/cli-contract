@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
 import {
@@ -408,13 +407,11 @@ void test("definition time validates typed examples and projects help and round-
   const expectedSecondHelpLine =
     "tool task inspect '--output=text' '--count=5' '--enabled' '--tag=fixed mode' '--' target path";
   assert.ok(help.includes(`  ${expectedSecondHelpLine}\n`));
-  const secondShellRoundTrip = spawnSync(
-    "/bin/sh",
-    ["-c", `set -- ${expectedSecondHelpLine}; printf '%s\\0' "$@"`],
-    { encoding: "utf8" },
-  );
-  assert.equal(secondShellRoundTrip.status, 0, secondShellRoundTrip.stderr);
-  assert.deepEqual(secondShellRoundTrip.stdout?.split("\0").slice(0, -1), [
+  assert.deepEqual(parsePosixCommandLineOracle(expectedSecondHelpLine), [
+    "tool",
+    ...(examples?.[1]?.argv ?? []),
+  ]);
+  assert.deepEqual(parsePowerShellCommandLineOracle(expectedSecondHelpLine), [
     "tool",
     ...(examples?.[1]?.argv ?? []),
   ]);
@@ -539,13 +536,11 @@ void test("definition time validates typed examples and projects help and round-
       "  inspect-cli '--output=text' '--no-verbose' '--' docs\n",
     ),
   );
-  const rootShellRoundTrip = spawnSync(
-    "/bin/sh",
-    ["-c", `set -- ${expectedRootFirstLine}; printf '%s\\0' "$@"`],
-    { encoding: "utf8" },
-  );
-  assert.equal(rootShellRoundTrip.status, 0, rootShellRoundTrip.stderr);
-  assert.deepEqual(rootShellRoundTrip.stdout?.split("\0").slice(0, -1), [
+  assert.deepEqual(parsePosixCommandLineOracle(expectedRootFirstLine), [
+    "inspect-cli",
+    ...(namedRootCli.manifest.commands.inspectRoot.examples?.[0]?.argv ?? []),
+  ]);
+  assert.deepEqual(parsePowerShellCommandLineOracle(expectedRootFirstLine), [
     "inspect-cli",
     ...(namedRootCli.manifest.commands.inspectRoot.examples?.[0]?.argv ?? []),
   ]);
@@ -1097,7 +1092,7 @@ void test("help projects shared lines, per-shell quoting, PowerShell-only JSON, 
   );
 });
 
-void test("defineCli preserves display-restricted valid examples and /bin/sh round-trips copyable special tokens and reserved roots", async () => {
+void test("defineCli preserves display-restricted valid examples and projects cross-shell lines for copyable special tokens and reserved roots", async () => {
   const defineCopyable = defineCli();
   const copyableInput = z.object({
     tags: z.array(z.string()),
@@ -1194,15 +1189,15 @@ void test("defineCli preserves display-restricted valid examples and /bin/sh rou
   assert.ok(posixLine.startsWith("'repeat' "), posixLine);
   assert.ok(help.includes("  PowerShell 7.6 · repeat · JSON\n"));
 
-  // Strip the single-quoted command token and execute the projected argument tokens directly in /bin/sh.
-  const posixArgsSegment = posixLine.slice("'repeat' ".length);
-  const shResult = spawnSync(
-    "/bin/sh",
-    ["-c", `set -- ${posixArgsSegment}; printf '%s\\0' "$@"`],
-    { encoding: "utf8" },
+  assert.deepEqual(parsePosixCommandLineOracle(posixLine), [
+    "repeat",
+    ...firstExampleArgv,
+  ]);
+  verifyProjectedHelpAgainstOracles("repeat", firstExampleArgv);
+  verifyProjectedHelpAgainstOracles(
+    "repeat",
+    manifestExamples?.[1]?.argv ?? [],
   );
-  assert.equal(shResult.status, 0, shResult.stderr);
-  assert.deepEqual(shResult.stdout?.split("\0").slice(0, -1), firstExampleArgv);
 
   // Also test reserved root names defined through public defineCli across POSIX/Bash/Zsh/PowerShell.
   for (const reservedRoot of [

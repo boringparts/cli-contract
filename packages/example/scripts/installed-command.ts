@@ -5,6 +5,20 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { release as osRelease, tmpdir } from "node:os";
 import { dirname, posix, resolve, win32 } from "node:path";
 
+import {
+  controlledBoundaryExamples,
+  createArgvCaptureHarness,
+  createGlobBaitDirectory,
+  defaultShellRoundTripSeed,
+  generateFixedSeedProbeSamples,
+  quotedRootBoundaryExamples,
+  toExpectedProbeExamples,
+  verifyCapturedInvocation,
+  verifyHelpExamplesRoundTrip,
+  writeControlledProbePackage,
+  type ExpectedHelpExample,
+} from "./shell-round-trip.ts";
+
 export type SupportedShell = "sh" | "bash" | "zsh" | "pwsh";
 
 export interface WritableOutput {
@@ -78,6 +92,7 @@ export interface RunInLauncherShellOptions {
   readonly cwd?: string;
   readonly extraEnv?: Readonly<Record<string, string | undefined>>;
   readonly stdin?: string;
+  readonly timeoutMs?: number;
 }
 
 export interface ShellExecutionResult {
@@ -101,6 +116,7 @@ export interface InstalledExampleLauncher {
   readonly targetNodeBinDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
+  readonly requiredShells: readonly ProbedShell[];
   runInShell(
     commandLine: string,
     options?: RunInLauncherShellOptions,
@@ -116,12 +132,25 @@ export interface WithInstalledExampleCommandOptions {
   readonly tempRoot?: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly stderr?: WritableOutput;
+  readonly report?: WritableOutput;
+}
+
+export interface VerifyControlledExampleShellRoundTripOptions {
+  readonly project: string;
+  readonly runtimeVersion: string;
+  readonly targetNodeExecPath?: string;
+  readonly tempRoot?: string;
+  readonly baseEnv?: NodeJS.ProcessEnv;
+  readonly stderr?: WritableOutput;
+  readonly report?: WritableOutput;
+  readonly seed?: number;
 }
 
 interface DiagnosticState {
   actualNodeVersion: string;
   shell: string;
   shellVersion: string;
+  requiredShells?: string;
   commandLine?: string;
   expectedLauncherPath?: string;
   actualLauncherPath?: string;
@@ -129,6 +158,7 @@ interface DiagnosticState {
 
 const defaultCommandName = "user";
 const defaultEntryRelativePath = "dist/main.js";
+const defaultShellTimeoutMs = 30_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -238,12 +268,29 @@ function resolvePnpmExecutable(
   return { command: "pnpm", prefixArgs: [] };
 }
 
-function primaryShellForPlatform(platform: NodeJS.Platform): SupportedShell {
-  if (platform === "linux" || platform === "darwin") return "sh";
-  if (platform === "win32") return "pwsh";
+/**
+ * Returns the platform-required native shells that must all be present for
+ * full installed-command round-trip verification (never substituted on failure).
+ */
+export function requiredShellsForPlatform(
+  platform: NodeJS.Platform,
+): readonly SupportedShell[] {
+  if (platform === "linux") return ["sh", "bash"];
+  if (platform === "darwin") return ["sh", "bash", "zsh"];
+  if (platform === "win32") return ["pwsh"];
   throw new Error(
     `Unsupported platform for installed example verification: ${platform}`,
   );
+}
+
+function primaryShellForPlatform(platform: NodeJS.Platform): SupportedShell {
+  const [primary] = requiredShellsForPlatform(platform);
+  if (primary === undefined) {
+    throw new Error(
+      `Unsupported platform for installed example verification: ${platform}`,
+    );
+  }
+  return primary;
 }
 
 function normalizePathForComparison(
@@ -486,6 +533,20 @@ export function probeRequiredShell(
 }
 
 /**
+ * Probes every native shell required for `platform`, failing immediately if any
+ * required shell is missing or fails version verification.
+ */
+export function probePlatformRequiredShells(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  options: ProbeShellOptions = {},
+): readonly ProbedShell[] {
+  return requiredShellsForPlatform(platform).map((shell) =>
+    probeRequiredShell(shell, env, options),
+  );
+}
+
+/**
  * Locates `npm` on PATH and resolves its underlying `npm-cli.js` entrypoint so
  * the target Node.js runtime can execute `npm` directly without `.cmd` shims.
  */
@@ -650,6 +711,9 @@ function formatDiagnosticSummary(
     `targetNodeVersion=${runtimeVersion}`,
     `actualNodeVersion=${diagnostic.actualNodeVersion}`,
     `shell=${diagnostic.shell}${diagnostic.shellVersion ? ` (${diagnostic.shellVersion})` : ""}`,
+    ...(diagnostic.requiredShells === undefined
+      ? []
+      : [`requiredShells=${diagnostic.requiredShells}`]),
     `entryPath=${entryPath}`,
     ...(diagnostic.expectedLauncherPath === undefined
       ? []
@@ -763,7 +827,13 @@ async function runWithInstalledLauncher<T>(
       baseEnv,
       platform,
     });
-    const probedShells = new Map<SupportedShell, ProbedShell>();
+    const requiredShells = probePlatformRequiredShells(platform, env);
+    diagnostic.requiredShells = requiredShells
+      .map((item) => `${item.shell} (${item.version})`)
+      .join(", ");
+    const probedShells = new Map<SupportedShell, ProbedShell>(
+      requiredShells.map((item) => [item.shell, item]),
+    );
     const currentLauncherDir = launcherDir;
 
     const launcher: InstalledExampleLauncher = {
@@ -778,6 +848,7 @@ async function runWithInstalledLauncher<T>(
       targetNodeBinDir,
       env,
       platform,
+      requiredShells,
       runInShell(commandLine, runOptions) {
         const shell = runOptions?.shell ?? primaryShell;
         const runEnv = runOptions?.extraEnv
@@ -802,13 +873,12 @@ async function runWithInstalledLauncher<T>(
           cwd: runOptions?.cwd ?? currentLauncherDir,
           env: runEnv,
           encoding: "utf8",
-          ...(runOptions?.stdin === undefined
-            ? {}
-            : { input: runOptions.stdin }),
+          timeout: runOptions?.timeoutMs ?? defaultShellTimeoutMs,
+          input: runOptions?.stdin ?? "",
         });
         if (result.error) {
           throw new Error(
-            `Shell "${shell}" (${probed.version}) failed executing ${JSON.stringify(commandLine)}: ${result.error.message}`,
+            `Shell "${shell}" (${probed.version}) failed executing ${JSON.stringify(commandLine)}: ${result.error.message} (stdout=${JSON.stringify(result.stdout ?? "")}, stderr=${JSON.stringify(result.stderr ?? "")})`,
           );
         }
         return {
@@ -899,59 +969,70 @@ function verifyShellCommandAndNode(
 
   const commandLookupQuery =
     launcher.platform === "win32"
-      ? `(Get-Command ${launcher.commandName} -ErrorAction Stop).Source`
-      : `command -v ${launcher.commandName}`;
-  const commandLookup = launcher.runInShell(commandLookupQuery);
-  assertShellResult(commandLookup, commandLookupQuery, { status: 0 });
-  diagnostic.actualLauncherPath = commandLookup.stdout.trim();
-  verifyCommandResolution({
-    commandName: launcher.commandName,
-    resolvedPath: commandLookup.stdout,
-    expectedLauncherPath: launcher.expectedLauncherPath,
-    expectedEntryPath: launcher.entryPath,
-    platform: launcher.platform,
-  });
-
+      ? `(Get-Command '${launcher.commandName.replaceAll("'", "''")}' -ErrorAction Stop).Source`
+      : `command -v '${launcher.commandName.replaceAll("'", "'\\''")}'`;
   const nodeLookupQuery =
     launcher.platform === "win32"
       ? "(Get-Command node -ErrorAction Stop).Source; & node -p 'process.versions.node'"
       : "command -v node && node -p 'process.versions.node'";
-  const nodeLookup = launcher.runInShell(nodeLookupQuery);
-  assertShellResult(nodeLookup, nodeLookupQuery, { status: 0 });
-  const [resolvedNode = "", actualNodeVersion = ""] = nodeLookup.stdout
-    .trim()
-    .split(/\r?\n/u);
-  diagnostic.actualNodeVersion = actualNodeVersion || "unknown";
 
-  const actualNodeReal = realpathSync.native(resolvedNode);
-  const expectedNodeReal = realpathSync.native(launcher.targetNodeExecPath);
-  if (
-    normalizePathForComparison(actualNodeReal, launcher.platform) !==
-    normalizePathForComparison(expectedNodeReal, launcher.platform)
-  ) {
-    throw new Error(
-      `Shell resolved unexpected node binary: expected ${expectedNodeReal}, got ${actualNodeReal}`,
-    );
-  }
-  if (actualNodeVersion !== launcher.runtimeVersion) {
-    throw new Error(
-      `Shell selected unexpected Node version: expected ${launcher.runtimeVersion}, got ${actualNodeVersion}`,
-    );
+  for (const required of launcher.requiredShells) {
+    const commandLookup = launcher.runInShell(commandLookupQuery, {
+      shell: required.shell,
+    });
+    assertShellResult(commandLookup, commandLookupQuery, { status: 0 });
+    diagnostic.actualLauncherPath = commandLookup.stdout.trim();
+    verifyCommandResolution({
+      commandName: launcher.commandName,
+      resolvedPath: commandLookup.stdout,
+      expectedLauncherPath: launcher.expectedLauncherPath,
+      expectedEntryPath: launcher.entryPath,
+      platform: launcher.platform,
+    });
+
+    const nodeLookup = launcher.runInShell(nodeLookupQuery, {
+      shell: required.shell,
+    });
+    assertShellResult(nodeLookup, nodeLookupQuery, { status: 0 });
+    const [resolvedNode = "", actualNodeVersion = ""] = nodeLookup.stdout
+      .trim()
+      .split(/\r?\n/u);
+    diagnostic.actualNodeVersion = actualNodeVersion || "unknown";
+
+    const actualNodeReal = realpathSync.native(resolvedNode);
+    const expectedNodeReal = realpathSync.native(launcher.targetNodeExecPath);
+    if (
+      normalizePathForComparison(actualNodeReal, launcher.platform) !==
+      normalizePathForComparison(expectedNodeReal, launcher.platform)
+    ) {
+      throw new Error(
+        `Shell resolved unexpected node binary: expected ${expectedNodeReal}, got ${actualNodeReal}`,
+      );
+    }
+    if (actualNodeVersion !== launcher.runtimeVersion) {
+      throw new Error(
+        `Shell selected unexpected Node version: expected ${launcher.runtimeVersion}, got ${actualNodeVersion}`,
+      );
+    }
   }
 }
 
 /**
  * Verifies the built private example via its npm-installed `user` command
- * inside the native shell, asserting command path resolution, target Node.js
- * version selection, help text, and representative business invocations.
+ * inside every platform-required native shell, asserting command path
+ * resolution, Node.js version, unpreloaded production behavior, formal help
+ * `Examples` round-trip via `--require`, and the dropped-`--` counterexample.
  */
 export async function verifyInstalledExampleCommand(
   options: WithInstalledExampleCommandOptions,
 ): Promise<void> {
-  await runWithInstalledLauncher(options, (launcher, diagnostic) => {
+  const stderr = options.stderr ?? process.stderr;
+  const report = options.report ?? stderr;
+  await runWithInstalledLauncher(options, async (launcher, diagnostic) => {
     verifyShellCommandAndNode(launcher, diagnostic);
     const cmd = launcher.commandName;
 
+    // 1. Unpreloaded production invocations (no NODE_OPTIONS / --require).
     const rootHelp = launcher.runInShell(`${cmd} --help`);
     assertShellResult(rootHelp, `${cmd} --help`, { status: 0, stderr: "" });
     for (const token of [
@@ -974,8 +1055,6 @@ export async function verifyInstalledExampleCommand(
       "Usage",
       `${cmd} get [--output <mode>] <id>`,
       "Examples",
-      `  ${cmd} get '--' alice\n`,
-      `  ${cmd} get '--output=structured' '--' alice\n`,
     ]) {
       assert.ok(
         getHelp.stdout.includes(token),
@@ -1030,5 +1109,223 @@ export async function verifyInstalledExampleCommand(
       variant: "notFound",
       data: { id: "bob" },
     });
+
+    // 2. Formal help Examples extraction + --require capture across all platform shells.
+    const captureDir = resolve(launcher.launcherDir, ".capture");
+    const workDir = resolve(launcher.launcherDir, ".bait-work");
+    await createGlobBaitDirectory(workDir);
+    const captureHarness = await createArgvCaptureHarness(captureDir);
+
+    const expectedUserExamples: readonly ExpectedHelpExample[] = [
+      {
+        label: "user-get-text",
+        expectedRootName: cmd,
+        expectedArgv: ["get", "--", "alice"],
+        expectedStatus: 0,
+        expectedStdout: "User profile\nAlice\n",
+        expectedStderr: "",
+      },
+      {
+        label: "user-get-structured",
+        expectedRootName: cmd,
+        expectedArgv: ["get", "--output=structured", "--", "alice"],
+        expectedStatus: 0,
+        expectedStderr: "",
+        validateStdout(stdout) {
+          assert.deepEqual(JSON.parse(stdout), {
+            schemaVersion: "3",
+            command: "lookup",
+            outputMode: "structured",
+            kind: "data",
+            variant: "found",
+            data: { name: "Alice" },
+          });
+        },
+      },
+    ];
+
+    const summary = verifyHelpExamplesRoundTrip({
+      launcher,
+      requiredShells: launcher.requiredShells.map((item) => item.shell),
+      helpCommandLine: `${cmd} get --help`,
+      expectedExamples: expectedUserExamples,
+      captureHarness,
+      workDir,
+    });
+
+    // 3. Explicit counterexample: `user get alice` yields identical business output
+    // and exit code, yet `--require` capture catches the missing `--` separator.
+    const counterexampleCmd = `${cmd} get alice`;
+    for (const required of launcher.requiredShells) {
+      const prepared = captureHarness.prepareRun(launcher.env);
+      const withoutSepResult = launcher.runInShell(counterexampleCmd, {
+        shell: required.shell,
+        cwd: workDir,
+        extraEnv: prepared.extraEnv,
+      });
+      const capturedWithoutSep = verifyCapturedInvocation({
+        label: "counterexample-no-separator",
+        commandLine: counterexampleCmd,
+        shell: required.shell,
+        shellVersion: withoutSepResult.shellVersion,
+        platform: launcher.platform,
+        expectedRuntimeVersion: launcher.runtimeVersion,
+        expectedEntryPath: launcher.entryPath,
+        expectedArgv: ["get", "alice"],
+        expectedStatus: 0,
+        expectedStdout: "User profile\nAlice\n",
+        expectedStderr: "",
+        captureFile: prepared.captureFile,
+        result: withoutSepResult,
+      });
+      assert.deepEqual(capturedWithoutSep.argv, ["get", "alice"]);
+
+      assert.throws(
+        () =>
+          verifyCapturedInvocation({
+            label: "counterexample-expected-separator",
+            commandLine: counterexampleCmd,
+            shell: required.shell,
+            shellVersion: withoutSepResult.shellVersion,
+            platform: launcher.platform,
+            expectedRuntimeVersion: launcher.runtimeVersion,
+            expectedEntryPath: launcher.entryPath,
+            expectedArgv: ["get", "--", "alice"],
+            expectedStatus: 0,
+            expectedStdout: "User profile\nAlice\n",
+            expectedStderr: "",
+            captureFile: prepared.captureFile,
+            result: withoutSepResult,
+            counterexample: `${counterexampleCmd} omits '--' while returning identical stdout and exitCode=0`,
+          }),
+        /Captured argv mismatch: expectedArgv=\["get","--","alice"\].*actualArgv=\["get","alice"\]/,
+      );
+    }
+
+    const shellReport = launcher.requiredShells
+      .map((item) => `${item.shell} (${item.version})`)
+      .join(", ");
+    report.write(
+      `Installed command verified [platform=${launcher.platform} (${osRelease()}), node=${launcher.runtimeVersion}, shells=${shellReport}, executedHelpCommands=${summary.executedCommandCount}, counterexamples=${launcher.requiredShells.length}]\n`,
+    );
   });
+}
+
+/**
+ * Builds an isolated multi-example CLI linked against the installed
+ * `@boringparts/cli-contract` inside `options.project` and verifies formal
+ * `--help` extraction, `--require` argv round-trip, and JSON fallback integrity
+ * across all platform-required shells.
+ */
+export async function verifyControlledExampleShellRoundTrip(
+  options: VerifyControlledExampleShellRoundTripOptions,
+): Promise<void> {
+  const tempRoot = options.tempRoot ?? tmpdir();
+  const stderr = options.stderr ?? process.stderr;
+  const report = options.report ?? stderr;
+  const seed = options.seed ?? defaultShellRoundTripSeed;
+  const probeDir = await mkdtemp(
+    resolve(tempRoot, `cli-contract-shell-probe-${options.runtimeVersion}-`),
+  );
+
+  try {
+    const sampled = generateFixedSeedProbeSamples(seed, 6);
+    const allProbeSamples = [...controlledBoundaryExamples, ...sampled];
+    await writeControlledProbePackage(
+      probeDir,
+      options.project,
+      allProbeSamples,
+      quotedRootBoundaryExamples,
+    );
+
+    let totalExecuted = 0;
+    let totalJson = 0;
+    let reportedShells: readonly ProbedShell[] = [];
+
+    await runWithInstalledLauncher(
+      {
+        project: probeDir,
+        runtimeVersion: options.runtimeVersion,
+        commandName: "cli-probe",
+        entryRelativePath: "bin/cli-probe.js",
+        ...(options.targetNodeExecPath === undefined
+          ? {}
+          : { targetNodeExecPath: options.targetNodeExecPath }),
+        tempRoot,
+        ...(options.baseEnv === undefined ? {} : { baseEnv: options.baseEnv }),
+        stderr,
+      },
+      async (launcher, diagnostic) => {
+        verifyShellCommandAndNode(launcher, diagnostic);
+        reportedShells = launcher.requiredShells;
+        const captureDir = resolve(launcher.launcherDir, ".capture");
+        const workDir = resolve(launcher.launcherDir, ".bait-work");
+        await createGlobBaitDirectory(workDir);
+        const captureHarness = await createArgvCaptureHarness(captureDir);
+
+        const summary = verifyHelpExamplesRoundTrip({
+          launcher,
+          requiredShells: launcher.requiredShells.map((item) => item.shell),
+          helpCommandLine: "cli-probe --help",
+          expectedExamples: toExpectedProbeExamples(
+            "cli-probe",
+            allProbeSamples,
+          ),
+          captureHarness,
+          workDir,
+        });
+        totalExecuted += summary.executedCommandCount;
+        totalJson += summary.verifiedJsonCount;
+      },
+    );
+
+    await runWithInstalledLauncher(
+      {
+        project: probeDir,
+        runtimeVersion: options.runtimeVersion,
+        commandName: "123cli",
+        entryRelativePath: "bin/123cli.js",
+        ...(options.targetNodeExecPath === undefined
+          ? {}
+          : { targetNodeExecPath: options.targetNodeExecPath }),
+        tempRoot,
+        ...(options.baseEnv === undefined ? {} : { baseEnv: options.baseEnv }),
+        stderr,
+      },
+      async (launcher, diagnostic) => {
+        verifyShellCommandAndNode(launcher, diagnostic);
+        const captureDir = resolve(launcher.launcherDir, ".capture");
+        const workDir = resolve(launcher.launcherDir, ".bait-work");
+        await createGlobBaitDirectory(workDir);
+        const captureHarness = await createArgvCaptureHarness(captureDir);
+
+        const helpCommandLine =
+          launcher.platform === "win32"
+            ? "& '123cli' --help"
+            : "'123cli' --help";
+        const summary = verifyHelpExamplesRoundTrip({
+          launcher,
+          requiredShells: launcher.requiredShells.map((item) => item.shell),
+          helpCommandLine,
+          expectedExamples: toExpectedProbeExamples(
+            "123cli",
+            quotedRootBoundaryExamples,
+          ),
+          captureHarness,
+          workDir,
+        });
+        totalExecuted += summary.executedCommandCount;
+        totalJson += summary.verifiedJsonCount;
+      },
+    );
+
+    const shellReport = reportedShells
+      .map((item) => `${item.shell} (${item.version})`)
+      .join(", ");
+    report.write(
+      `Shell round-trip verified [platform=${process.platform} (${osRelease()}), node=${options.runtimeVersion}, shells=${shellReport}, seed=0x${seed.toString(16)}, examples=${allProbeSamples.length + quotedRootBoundaryExamples.length}, executedCommands=${totalExecuted}, verifiedJsonFallbacks=${totalJson}]\n`,
+    );
+  } finally {
+    await rm(probeDir, { recursive: true, force: true });
+  }
 }
