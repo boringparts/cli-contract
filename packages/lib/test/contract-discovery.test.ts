@@ -741,13 +741,11 @@ void test("ordinary help lists only applicable schema calls", async () => {
   if (summary.kind !== "summary") return;
   assert.deepEqual(summary.examples, cli.manifest.commands.inspect.examples);
   assert.ok(
-    help.includes(
-      "  'workspace' 'tools' 'inspect' '--format=json' '--' 'sample'\n",
-    ),
+    help.includes("  workspace tools inspect '--format=json' '--' sample\n"),
   );
   assert.ok(
     help.includes(
-      "  'workspace' 'tools' 'inspect' '--output=structured' '--format=text' '--' 'fixed-mode'\n",
+      "  workspace tools inspect '--output=structured' '--format=text' '--' fixed-mode\n",
     ),
   );
 });

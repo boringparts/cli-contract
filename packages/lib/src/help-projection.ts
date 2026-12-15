@@ -13,6 +13,7 @@ import type {
 } from "./contract-discovery.ts";
 import { ContractExecutionError } from "./contract-execution-error.ts";
 import { isSingleLineText } from "./description.ts";
+import { projectCommandExampleHelpEntries } from "./example-shell-projection.ts";
 import { isPlainRecord } from "./json-value.ts";
 
 const helpCapabilityType = Symbol("HelpCapability.type");
@@ -1046,8 +1047,8 @@ export function renderCommandHelp(input: HelpProjectionInput): string {
   appendHelpSegment(
     segments,
     headings?.examples,
-    input.command.examples.map((example) =>
-      helpLine(projectCommandExample(input.rootName, example.argv)),
+    input.command.examples.flatMap((example) =>
+      projectCommandExampleHelpEntries(input.rootName, example.argv),
     ),
   );
   appendHelpSegment(
@@ -1071,17 +1072,6 @@ type HelpEntry =
 
 function helpLine(value: string): HelpEntry {
   return { kind: "line", value };
-}
-
-function projectCommandExample(
-  rootName: string,
-  argv: readonly string[],
-): string {
-  return [rootName, ...argv].map(quotePosixShellToken).join(" ");
-}
-
-function quotePosixShellToken(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function helpDetail(summary: string, detail: string): HelpEntry {

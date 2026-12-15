@@ -171,9 +171,9 @@ void test("declared examples drive the real lookup process and appear verbatim i
   assert.equal(help.status, 0);
   assert.equal(help.stderr, "");
   assert.ok(help.stdout.includes("Examples"));
-  assert.ok(help.stdout.includes("  'user' 'get' '--' 'alice'\n"));
+  assert.ok(help.stdout.includes("  user get '--' alice\n"));
   assert.ok(
-    help.stdout.includes("  'user' 'get' '--output=structured' '--' 'alice'\n"),
+    help.stdout.includes("  user get '--output=structured' '--' alice\n"),
   );
 });
 
