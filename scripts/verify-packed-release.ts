@@ -770,8 +770,11 @@ export function parseTarArchive(
     const rawName = readNullTerminatedUtf8(header.subarray(0, 100));
     const rawPrefix = readNullTerminatedUtf8(header.subarray(345, 500));
     const rawSize = readNullTerminatedUtf8(header.subarray(124, 136)).trim();
+    if (rawSize !== "" && !/^[0-7]+$/.test(rawSize)) {
+      throw new Error(`Invalid tar entry size in ${label}: ${rawSize}`);
+    }
     const headerSize = rawSize === "" ? 0 : Number.parseInt(rawSize, 8);
-    if (!Number.isFinite(headerSize) || headerSize < 0) {
+    if (!Number.isSafeInteger(headerSize) || headerSize < 0) {
       throw new Error(`Invalid tar entry size in ${label}: ${rawSize}`);
     }
     const size = nextPaxSize ?? headerSize;

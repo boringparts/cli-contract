@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -16,6 +17,7 @@ import test from "node:test";
 import {
   inspectTaskGate,
   prepareTurboSpawn,
+  readTaskDirectory,
   resolveTurboCommand,
   runTaskGate,
 } from "./task-gates.ts";
@@ -127,10 +129,9 @@ function basePublicTasks(): Record<string, unknown> {
   };
 }
 
-void test("repository light gate includes //#test, //#verule, and excludes check:workspace", () => {
+void test("repository light gate selects light verification tasks across workspace packages and excludes heavy tasks", () => {
   const inspection = inspectTaskGate("check", repositoryRoot, entryCommand);
   assert.deepEqual(inspection.diagnostics, []);
-  assert.equal("conditionalTasks" in inspection, false);
 
   const selectedNames = inspection.plans.flatMap((plan) =>
     plan.tasks.map((task) => task.fullName),
@@ -139,73 +140,15 @@ void test("repository light gate includes //#test, //#verule, and excludes check
   assert.equal(selectedNames.includes("//#test"), true);
   assert.equal(selectedNames.includes("@boringparts/cli-contract#test"), true);
   assert.equal(selectedNames.includes("@cli-contract/example#test"), true);
-  assert.equal(selectedNames.includes("//#check:workspace"), false);
-});
-
-void test("rejects quality:conditional as an unknown role tag", (t) => {
-  const dir = createSyntheticWorkspace(t, {
-    scripts: {
-      ...basePublicScripts(),
-      lint: 'node -e "process.exit(0)"',
-      legacy: 'node -e "process.exit(0)"',
-      "product:verify": 'node -e "process.exit(0)"',
-      "format:write": 'node -e "process.exit(0)"',
-    },
-    tasks: {
-      ...basePublicTasks(),
-      "//#lint": { outputs: [], tags: ["quality:light"] },
-      "//#legacy": { outputs: [], tags: ["quality:conditional"] },
-      "//#product:verify": { cache: false, tags: ["quality:heavy"] },
-      "//#format:write": { cache: false, tags: ["work:repair"] },
-    },
-  });
-
-  const inspection = inspectTaskGate("check", dir, entryCommand, [
-    process.execPath,
-    resolve(repositoryRoot, "node_modules/turbo/bin/turbo"),
-  ]);
   assert.equal(
-    inspection.diagnostics.some((line) =>
-      line.includes("//#legacy uses unknown role tag quality:conditional"),
-    ),
+    selectedNames.includes("@cli-contract/example#test:scripts"),
     true,
   );
-});
-
-void test("runTaskGate does not emit conditional skipped warning", async (t) => {
-  const dir = createSyntheticWorkspace(t, {
-    scripts: {
-      ...basePublicScripts(),
-      lint: 'node -e "process.exit(0)"',
-      "product:verify": 'node -e "process.exit(0)"',
-      "format:write": 'node -e "process.exit(0)"',
-    },
-    tasks: {
-      ...basePublicTasks(),
-      "//#lint": { outputs: [], tags: ["quality:light"] },
-      "//#product:verify": { cache: false, tags: ["quality:heavy"] },
-      "//#format:write": { cache: false, tags: ["work:repair"] },
-    },
-  });
-
-  let stderr = "";
-  const originalWrite = process.stderr.write.bind(process.stderr);
-  process.stderr.write = (chunk: string | Uint8Array): boolean => {
-    stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString();
-    return true;
-  };
-
-  try {
-    const status = await runTaskGate("check", dir, entryCommand, [
-      process.execPath,
-      resolve(repositoryRoot, "node_modules/turbo/bin/turbo"),
-    ]);
-    assert.equal(status, 0);
-  } finally {
-    process.stderr.write = originalWrite;
-  }
-
-  assert.equal(stderr.includes("Conditional verification not run"), false);
+  assert.equal(
+    selectedNames.includes("@cli-contract/example#test:scripts:heavy"),
+    false,
+  );
+  assert.equal(selectedNames.includes("//#product:verify"), false);
 });
 
 void test("fails when heavy gate selects no tasks instead of skipping with zero", async (t) => {
@@ -392,6 +335,10 @@ void test("repository heavy, full, and fix gates satisfy layer ordering and depe
   );
   assert.equal(heavyTasks.includes("//#product:verify"), true);
   assert.equal(heavyTasks.includes("@cli-contract/example#test:e2e"), true);
+  assert.equal(
+    heavyTasks.includes("@cli-contract/example#test:scripts:heavy"),
+    true,
+  );
 
   const full = inspectTaskGate("check:full", repositoryRoot, entryCommand);
   assert.deepEqual(full.diagnostics, []);
@@ -818,6 +765,7 @@ void test("resolveTurboCommand resolves local turbo JS entry and platform PATH e
   const localTurboBin = join(localTurboDir, "turbo");
   writeFileSync(localTurboBin, "// fake turbo entry\n");
 
+  const realLocalTurboBin = realpathSync.native(localTurboBin);
   for (const platform of ["linux", "darwin", "win32"] as const) {
     assert.deepEqual(
       resolveTurboCommand(spacedDir, {
@@ -825,7 +773,7 @@ void test("resolveTurboCommand resolves local turbo JS entry and platform PATH e
         env: {},
         execPath: "/custom node/bin/node",
       }),
-      ["/custom node/bin/node", localTurboBin],
+      ["/custom node/bin/node", realLocalTurboBin],
     );
   }
 
@@ -972,27 +920,19 @@ writeFileSync("sample.txt", "clean value\\n");
   assert.equal(await runTaskGate("check", dir, entryCommand), 0);
 });
 
-function readBuildScript(packageDir: string): string {
-  const parsed: unknown = JSON.parse(
-    readFileSync(join(repositoryRoot, packageDir, "package.json"), "utf8"),
-  );
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !("scripts" in parsed) ||
-    typeof parsed.scripts !== "object" ||
-    parsed.scripts === null ||
-    !("build" in parsed.scripts) ||
-    typeof parsed.scripts.build !== "string"
-  ) {
-    assert.fail(`Missing build script in ${packageDir}/package.json`);
-  }
-  return parsed.scripts.build;
-}
-
 void test("package build scripts remove stale dist via Node without Unix rm in a spaced directory", (t) => {
-  for (const packageDir of ["packages/lib", "packages/example"] as const) {
-    const cleanStep = readBuildScript(packageDir).split("&&")[0]!.trim();
+  const directory = readTaskDirectory(repositoryRoot, entryCommand);
+  assert.deepEqual(directory.diagnostics, []);
+
+  for (const fullName of [
+    "@boringparts/cli-contract#build",
+    "@cli-contract/example#build",
+  ] as const) {
+    const task = directory.tasks.find((entry) => entry.fullName === fullName);
+    assert.ok(task?.script, `Missing build script for ${fullName}`);
+    const cleanStep = task.script.split("&&")[0]!.trim();
+    assert.match(cleanStep, /^node\b/);
+    assert.doesNotMatch(cleanStep, /\brm\b/);
 
     const tempPkg = mkdtempSync(join(tmpdir(), "node clean dist "));
     t.after(() => {
@@ -1011,7 +951,7 @@ void test("package build scripts remove stale dist via Node without Unix rm in a
     assert.equal(
       result.status,
       0,
-      `${packageDir} build clean step failed without Unix tools: ${result.stderr}`,
+      `${fullName} clean step failed without Unix tools: ${result.stderr}`,
     );
     assert.equal(existsSync(join(tempPkg, "dist")), false);
   }

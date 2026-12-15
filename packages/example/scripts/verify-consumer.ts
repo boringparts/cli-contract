@@ -222,18 +222,16 @@ async function verifyExampleOnRuntime(
       report: process.stdout,
     });
     if (argv) {
-      const prepared = prepareCommandSpawn(
-        resolvePnpmCommand(),
-        ["exec", "node", "dist/main.js", ...argv],
-        { env: isolatedEnv },
+      const result = spawnSync(
+        actualRuntime.execPath,
+        ["dist/main.js", ...argv],
+        {
+          cwd: project,
+          env: isolatedEnv,
+          shell: false,
+          stdio: "inherit",
+        },
       );
-      const result = spawnSync(prepared.file, [...prepared.args], {
-        cwd: project,
-        env: isolatedEnv,
-        shell: prepared.shell,
-        windowsVerbatimArguments: prepared.windowsVerbatimArguments,
-        stdio: "inherit",
-      });
       if (result.error) throw result.error;
       if (result.status !== 0)
         throw new Error(

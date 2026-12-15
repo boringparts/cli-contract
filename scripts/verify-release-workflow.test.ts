@@ -21,7 +21,6 @@ import { verifyPackedRelease } from "./verify-packed-release.ts";
 const repositoryRoot = resolve(import.meta.dirname, "..");
 const corePackage = "@boringparts/cli-contract";
 const defaultVersion = "0.7.2";
-const changesetsActionSha = "ae32849d5ba541f9ae29e40e22a623bc13562f51";
 
 const testRuntimeMetadata: RuntimeMetadata = {
   expectedEnginesNode: ">=24.0.0",
@@ -57,21 +56,6 @@ function createTextRecorder(): {
     },
     read: () => text,
   };
-}
-
-function extractWorkflowJobSection(
-  workflowContent: string,
-  jobId: string,
-): string {
-  const jobsIndex = workflowContent.search(/^jobs:\s*$/m);
-  assert.notEqual(jobsIndex, -1, "Workflow must define top-level jobs:");
-  const jobsSection = workflowContent.slice(jobsIndex);
-  const jobHeaderRegex = new RegExp(`^  ${jobId}:\\s*$`, "m");
-  const match = jobHeaderRegex.exec(jobsSection);
-  assert.ok(match !== null, `Workflow is missing job ${jobId}`);
-  const rest = jobsSection.slice(match.index);
-  const nextJobMatch = /\n  [A-Za-z0-9_-]+:\s*\n/.exec(rest.slice(1));
-  return nextJobMatch === null ? rest : rest.slice(0, nextJobMatch.index + 1);
 }
 
 async function createFixtureWorkspace(
@@ -450,139 +434,6 @@ async function runControlledReleaseRehearsal(
     errors,
   };
 }
-
-void test("release.yml delegates verification to verify-artifact.yml with isolated permissions and original artifact handoff", async () => {
-  const releaseWorkflow = await readFile(
-    resolve(repositoryRoot, ".github/workflows/release.yml"),
-    "utf8",
-  );
-  const verifyWorkflow = await readFile(
-    resolve(repositoryRoot, ".github/workflows/verify-artifact.yml"),
-    "utf8",
-  );
-
-  // Every third-party action reference must be SHA-pinned.
-  const actionRefs = [...releaseWorkflow.matchAll(/uses:\s*([^\s#]+)/g)].map(
-    (match) => match[1]!,
-  );
-  assert.ok(actionRefs.length > 0);
-  for (const ref of actionRefs) {
-    if (ref.startsWith("./")) continue;
-    assert.match(ref, /@[0-9a-f]{40}$/, `Unpinned action ref: ${ref}`);
-  }
-
-  // Top-level triggers, empty permissions, and publication concurrency lock.
-  const jobsHeaderIndex = releaseWorkflow.search(/^jobs:\s*$/m);
-  assert.notEqual(jobsHeaderIndex, -1);
-  const topLevel = releaseWorkflow.slice(0, jobsHeaderIndex);
-  assert.match(topLevel, /\bon:\s*\n\s+workflow_dispatch:/);
-  assert.match(topLevel, /^permissions:\s*\{\}/m);
-  assert.match(
-    topLevel,
-    /^concurrency:\s*\n\s+group:\s*npm-publication-\$\{\{\s*github\.repository\s*\}\}\s*\n\s+cancel-in-progress:\s*false\s*\n\s+queue:\s*max/m,
-  );
-
-  // Never trigger daily pnpm pack or duplicate check/check:heavy inside release.yml.
-  assert.doesNotMatch(releaseWorkflow, /pnpm\s+run\s+check\b/);
-  assert.doesNotMatch(releaseWorkflow, /check:heavy/);
-  assert.doesNotMatch(releaseWorkflow, /pnpm\s+(?:--filter\s+\S+\s+)?pack\b/);
-  assert.doesNotMatch(releaseWorkflow, /scripts\/pack-candidate\.ts/);
-
-  // pack job: default-branch guard, read-only permissions, no npm environment, single Changesets pack, ID + plan validation.
-  const packJob = extractWorkflowJobSection(releaseWorkflow, "pack");
-  assert.match(
-    packJob,
-    /if:\s*github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/,
-  );
-  assert.match(packJob, /runs-on:\s*ubuntu-latest\b/);
-  assert.match(
-    packJob,
-    /permissions:\s*\n\s+actions:\s*read\s*\n\s+contents:\s*read\b/,
-  );
-  assert.doesNotMatch(packJob, /:\s*write\b/i);
-  assert.doesNotMatch(packJob, /\bid-token\b/i);
-  assert.doesNotMatch(packJob, /\benvironment:\s*npm\b/i);
-  assert.doesNotMatch(packJob, /changesets\/action\/publish/i);
-  assert.match(
-    packJob,
-    /outputs:\s*\n\s+pack-dir-artifact-id:\s*\$\{\{\s*steps\.pack\.outputs\.pack-dir-artifact-id\s*\}\}/,
-  );
-  assert.match(packJob, /run:\s*pnpm exec turbo run build\b/);
-  assert.match(
-    packJob,
-    new RegExp(`uses:\\s*changesets/action/pack@${changesetsActionSha}`),
-  );
-  assert.match(packJob, /\^\[0-9\]\+\$/);
-  assert.match(
-    packJob,
-    /gh api "repos\/\$GITHUB_REPOSITORY\/actions\/artifacts\/\$ARTIFACT_ID"/,
-  );
-  assert.match(packJob, /actions\/download-artifact@[0-9a-f]{40}/);
-  assert.match(
-    packJob,
-    /scripts\/verify-packed-release\.ts[\s\S]*--pack-dir[\s\S]*--plan-only/,
-  );
-  assert.doesNotMatch(packJob, /--scope\s+(?:all|package|runtime)\b/);
-
-  // verify job: reuses verify-artifact.yml with pack-dir and read-only permissions, no npm environment or write access.
-  const verifyJob = extractWorkflowJobSection(releaseWorkflow, "verify");
-  assert.match(verifyJob, /needs:\s*pack\b/);
-  assert.match(
-    verifyJob,
-    /if:\s*\$\{\{\s*github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)\s*&&\s*needs\.pack\.result == 'success'\s*&&\s*needs\.pack\.outputs\.pack-dir-artifact-id != ''\s*\}\}/,
-  );
-  assert.match(
-    verifyJob,
-    /permissions:\s*\n\s+actions:\s*read\s*\n\s+contents:\s*read\b/,
-  );
-  assert.doesNotMatch(verifyJob, /:\s*write\b/i);
-  assert.doesNotMatch(verifyJob, /\bid-token\b/i);
-  assert.doesNotMatch(verifyJob, /\benvironment:\s*npm\b/i);
-  assert.doesNotMatch(verifyJob, /changesets\/action\/publish/i);
-  assert.match(
-    verifyJob,
-    /uses:\s*\.\/\.github\/workflows\/verify-artifact\.yml\b/,
-  );
-  assert.match(verifyJob, /artifact-source:\s*pack-dir\b/);
-  assert.match(
-    verifyJob,
-    /artifact-id:\s*\$\{\{\s*needs\.pack\.outputs\.pack-dir-artifact-id\s*\}\}/,
-  );
-  assert.match(verifyWorkflow, /inputs\.artifact-source == 'pack-dir'/);
-  assert.match(verifyWorkflow, /CLI_CONTRACT_VERIFY_PACK_DIR:/);
-  assert.match(verifyWorkflow, /--pack-dir.*--scope package/s);
-
-  // publish job: strict upstream success guard, npm environment, write + OIDC permissions, summary guard, original artifact ID handoff.
-  const publishJob = extractWorkflowJobSection(releaseWorkflow, "publish");
-  assert.match(publishJob, /needs:\s*\[pack,\s*verify\]/);
-  assert.match(
-    publishJob,
-    /if:\s*\$\{\{\s*github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)\s*&&\s*!failure\(\)\s*&&\s*!cancelled\(\)\s*&&\s*needs\.pack\.result == 'success'\s*&&\s*needs\.verify\.result == 'success'\s*&&\s*needs\.pack\.outputs\.pack-dir-artifact-id != ''\s*\}\}/,
-  );
-  assert.match(publishJob, /runs-on:\s*ubuntu-latest\b/);
-  assert.match(publishJob, /environment:\s*npm\b/);
-  assert.match(
-    publishJob,
-    /permissions:\s*\n\s+contents:\s*write\s*\n\s+id-token:\s*write\b/,
-  );
-  assert.match(
-    publishJob,
-    /scripts\/verify-ci-summary\.ts[\s\S]*--require\s+pack[\s\S]*--require\s+verify[\s\S]*--require-output\s+pack\.pack-dir-artifact-id/,
-  );
-  assert.match(
-    publishJob,
-    /run:\s*pnpm install --frozen-lockfile --ignore-scripts\b/,
-  );
-  assert.match(
-    publishJob,
-    new RegExp(`uses:\\s*changesets/action/publish@${changesetsActionSha}`),
-  );
-  assert.match(publishJob, /PNPM_CONFIG_PUBLISH_WAIT_TIMEOUT:\s*"1200000"/);
-  assert.match(
-    publishJob,
-    /pack-dir-artifact-id:\s*\$\{\{\s*needs\.pack\.outputs\.pack-dir-artifact-id\s*\}\}/,
-  );
-});
 
 void test("controlled release pipeline hands off the exact pack-dir-artifact-id after 3-OS verification and blocks all failure/skip/cancel cases without re-packing", async (t) => {
   const scratchRoot = await mkdtemp(

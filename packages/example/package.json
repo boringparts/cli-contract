@@ -19,10 +19,12 @@
     "lint": "oxlint --quiet --format=unix --ignore-pattern node_modules .",
     "lint:fix": "oxlint --format=unix . --fix",
     "release:verify": "node --conditions=source scripts/verify-consumer.ts",
+    "report:shells": "node --conditions=source scripts/installed-command.ts --report-shells",
     "start": "node src/main.ts",
     "test": "node --test test/*.test.ts",
     "test:e2e": "node --test test/*.e2e.ts",
     "test:scripts": "node --conditions=source --test scripts/*.test.ts",
+    "test:scripts:heavy": "node --conditions=source --test scripts/*.heavy.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit --pretty false",
     "verify:published": "node --conditions=source scripts/verify-consumer.ts --published"
   },

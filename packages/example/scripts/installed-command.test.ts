@@ -1,30 +1,20 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import {
-  chmod,
-  mkdtemp,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
 
 import {
   buildIsolatedEnv,
+  commandLookupStatement,
   probePlatformRequiredShells,
   probeRequiredShell,
   requiredShellsForPlatform,
   resolveNpmCliScript,
   resolveShellInvocation,
+  runInstalledCommandCli,
   verifyCommandResolution,
-  verifyControlledExampleShellRoundTrip,
-  verifyInstalledExampleCommand,
-  withInstalledExampleCommand,
 } from "./installed-command.ts";
 
 function createWritableBuffer() {
@@ -43,59 +33,12 @@ function createWritableBuffer() {
   };
 }
 
-async function createMinimalExampleProject(
-  root: string,
-  options: {
-    readonly includeBin?: boolean;
-    readonly mainSource?: string;
-  } = {},
-): Promise<string> {
-  const project = resolve(root, "project");
-  await mkdir(resolve(project, "dist"), { recursive: true });
-  await writeFile(
-    resolve(project, "package.json"),
-    `${JSON.stringify({
-      name: "@cli-contract/example",
-      private: true,
-      type: "module",
-      ...(options.includeBin === false
-        ? {}
-        : { bin: { user: "./dist/main.js" } }),
-    })}\n`,
-  );
-  await writeFile(
-    resolve(project, "dist/main.js"),
-    options.mainSource ??
-      `#!/usr/bin/env node
-const args = process.argv.slice(2);
-if (args[0] === "--help") {
-  process.stdout.write("Usage\\n  user <command>\\nCommands\\n  get\\n  logs\\n  validate\\n");
-} else if (args[0] === "get" && args[1] === "--help") {
-  process.stdout.write("Usage\\n  user get [--output <mode>] <id>\\n\\nExamples\\n  user get '--' alice\\n  user get '--output=structured' '--' alice\\n");
-} else if (args[0] === "get" && args[1] === "--" && args[2] === "alice") {
-  process.stdout.write("User profile\\nAlice\\n");
-} else if (args[0] === "get" && args[1] === "alice") {
-  process.stdout.write("User profile\\nAlice\\n");
-} else if (args[0] === "get" && args[1] === "--output=structured" && args[2] === "--" && args[3] === "alice") {
-  process.stdout.write('{"schemaVersion":"3","command":"lookup","outputMode":"structured","kind":"data","variant":"found","data":{"name":"Alice"}}\\n');
-} else if (args[0] === "get" && args[1] === "--" && args[2] === "bob") {
-  process.stderr.write("User bob not found\\n\\nCheck the user identifier\\n");
-  process.exitCode = 1;
-} else if (args[0] === "get" && args[1] === "--output=structured" && args[2] === "--" && args[3] === "bob") {
-  process.stderr.write('{"schemaVersion":"3","command":"lookup","outputMode":"structured","kind":"failure","variant":"notFound","data":{"id":"bob"}}\\n');
-  process.exitCode = 1;
-} else {
-  process.exitCode = 64;
-}
-`,
-  );
-  return project;
-}
-
-void test("buildIsolatedEnv prepends directories to PATH on POSIX without mutating baseEnv", () => {
+void test("buildIsolatedEnv prepends directories to PATH on POSIX and strips BASH_ENV/ENV without mutating baseEnv", () => {
   const baseEnv: NodeJS.ProcessEnv = {
     PATH: "/usr/local/bin:/usr/bin",
     HOME: "/home/tester",
+    BASH_ENV: "/tmp/malicious-bash-env.sh",
+    ENV: "/tmp/malicious-sh-env.sh",
   };
 
   const isolated = buildIsolatedEnv(
@@ -116,15 +59,21 @@ void test("buildIsolatedEnv prepends directories to PATH on POSIX without mutati
   );
   assert.equal(isolated.CLI_TEST, "1");
   assert.equal(Object.hasOwn(isolated, "HOME"), false);
+  assert.equal(Object.hasOwn(isolated, "BASH_ENV"), false);
+  assert.equal(Object.hasOwn(isolated, "ENV"), false);
   assert.equal(baseEnv.PATH, "/usr/local/bin:/usr/bin");
   assert.equal(baseEnv.HOME, "/home/tester");
+  assert.equal(baseEnv.BASH_ENV, "/tmp/malicious-bash-env.sh");
+  assert.equal(baseEnv.ENV, "/tmp/malicious-sh-env.sh");
 });
 
-void test("buildIsolatedEnv normalizes Windows Path and PATH into a single key with semicolon delimiter", () => {
+void test("buildIsolatedEnv normalizes Windows Path and PATH into a single key with semicolon delimiter and strips shell hooks", () => {
   const baseEnv: NodeJS.ProcessEnv = {
     Path: "C:\\Windows\\System32",
     PATH: "C:\\Tools",
     SystemRoot: "C:\\Windows",
+    bash_env: "C:\\temp\\bash-env.sh",
+    Env: "C:\\temp\\sh-env.sh",
   };
 
   const isolated = buildIsolatedEnv(
@@ -144,79 +93,197 @@ void test("buildIsolatedEnv normalizes Windows Path and PATH into a single key w
     "C:\\temp\\launcher\\node_modules\\.bin;C:\\temp\\node-24;C:\\Windows\\System32;C:\\Tools",
   );
   assert.equal(isolated.SystemRoot, "C:\\Windows");
+  assert.equal(Object.hasOwn(isolated, "bash_env"), false);
+  assert.equal(Object.hasOwn(isolated, "Env"), false);
 });
 
-void test("verifyCommandResolution accepts expected POSIX symlink and rejects competing entries", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-resolve-"));
-  try {
-    const projectDir = resolve(root, "project");
-    const entryPath = resolve(projectDir, "dist/main.js");
-    const otherEntryPath = resolve(root, "other/main.js");
-    const binDir = resolve(root, "launcher/node_modules/.bin");
-    const globalBinDir = resolve(root, "global-bin");
-    await mkdir(resolve(projectDir, "dist"), { recursive: true });
-    await mkdir(resolve(root, "other"), { recursive: true });
-    await mkdir(binDir, { recursive: true });
-    await mkdir(globalBinDir, { recursive: true });
-    await writeFile(entryPath, "#!/usr/bin/env node\n");
-    await writeFile(otherEntryPath, "#!/usr/bin/env node\n");
+function mapVirtualPosixRealpath(targetPath: string): string {
+  const canonical = targetPath.startsWith("/var/")
+    ? `/private${targetPath}`
+    : targetPath;
+  if (canonical === "/private/var/tmp/launcher/node_modules/.bin/user") {
+    return "/private/var/tmp/project/dist/main.js";
+  }
+  if (canonical === "/private/var/tmp/global-bin/user") {
+    return "/private/var/tmp/other/main.js";
+  }
+  if (canonical === "/private/var/tmp/global-bin/user-alias") {
+    return "/private/var/tmp/project/dist/main.js";
+  }
+  return canonical;
+}
 
-    const expectedLauncherPath = resolve(binDir, "user");
-    await symlink(entryPath, expectedLauncherPath);
+void test("verifyCommandResolution validates POSIX symlink logic with injectable realpath across symlinked temp roots", () => {
+  const expectedLauncherPath = "/var/tmp/launcher/node_modules/.bin/user";
+  const expectedEntryPath = "/var/tmp/project/dist/main.js";
 
-    const competingLauncher = resolve(globalBinDir, "user");
-    await symlink(otherEntryPath, competingLauncher);
+  const verified = verifyCommandResolution({
+    commandName: "user",
+    resolvedPath: "/private/var/tmp/launcher/node_modules/.bin/user",
+    expectedLauncherPath,
+    expectedEntryPath,
+    platform: "linux",
+    realpath: mapVirtualPosixRealpath,
+  });
+  assert.equal(verified.resolvedEntry, "/private/var/tmp/project/dist/main.js");
 
-    const competingSameTarget = resolve(globalBinDir, "user-alias");
-    await symlink(entryPath, competingSameTarget);
+  assert.throws(
+    () =>
+      verifyCommandResolution({
+        commandName: "user",
+        resolvedPath: "",
+        expectedLauncherPath,
+        expectedEntryPath,
+        platform: "linux",
+        realpath: mapVirtualPosixRealpath,
+      }),
+    /not found/i,
+  );
+
+  assert.throws(
+    () =>
+      verifyCommandResolution({
+        commandName: "user",
+        resolvedPath: "/var/tmp/global-bin/user",
+        expectedLauncherPath,
+        expectedEntryPath,
+        platform: "linux",
+        realpath: mapVirtualPosixRealpath,
+      }),
+    /expected|mismatch/i,
+  );
+
+  assert.throws(
+    () =>
+      verifyCommandResolution({
+        commandName: "user",
+        resolvedPath: "/var/tmp/global-bin/user-alias",
+        expectedLauncherPath,
+        expectedEntryPath,
+        platform: "linux",
+        realpath: mapVirtualPosixRealpath,
+      }),
+    /expected|mismatch/i,
+  );
+});
+
+void test("verifyCommandResolution normalizes real OS symlink or junction temp paths via realpathSync.native", async (t) => {
+  const scratchRoot = await mkdtemp(
+    resolve(tmpdir(), "installed-cmd-resolve-"),
+  );
+  t.after(async () => {
+    await rm(scratchRoot, { recursive: true, force: true });
+  });
+
+  const realBase = resolve(scratchRoot, "real-base");
+  const linkBase = resolve(scratchRoot, "link-base");
+  await mkdir(realBase, { recursive: true });
+  await symlink(
+    realBase,
+    linkBase,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+
+  const projectDir = resolve(linkBase, "project");
+  const entryPath = resolve(projectDir, "dist/main.js");
+  const otherEntryPath = resolve(linkBase, "other/main.js");
+  const binDir = resolve(linkBase, "launcher/node_modules/.bin");
+  const globalBinDir = resolve(linkBase, "global-bin");
+  await mkdir(resolve(projectDir, "dist"), { recursive: true });
+  await mkdir(resolve(linkBase, "other"), { recursive: true });
+  await mkdir(binDir, { recursive: true });
+  await mkdir(globalBinDir, { recursive: true });
+  await writeFile(entryPath, "#!/usr/bin/env node\n");
+  await writeFile(otherEntryPath, "#!/usr/bin/env node\n");
+
+  const realEntryPath = realpathSync.native(entryPath);
+
+  if (process.platform === "win32") {
+    const expectedLauncherPath = resolve(binDir, "user.ps1");
+    await writeFile(expectedLauncherPath, "& node dist/main.js @args\r\n");
+    const competingCmd = resolve(binDir, "user.cmd");
+    await writeFile(competingCmd, "@echo off\r\n");
+    const globalPs1 = resolve(globalBinDir, "user.ps1");
+    await writeFile(globalPs1, "exit 99\r\n");
 
     const verified = verifyCommandResolution({
       commandName: "user",
       resolvedPath: expectedLauncherPath,
       expectedLauncherPath,
       expectedEntryPath: entryPath,
-      platform: "linux",
+      platform: "win32",
     });
-    assert.equal(verified.resolvedEntry, entryPath);
-
-    assert.throws(
-      () =>
-        verifyCommandResolution({
-          commandName: "user",
-          resolvedPath: "",
-          expectedLauncherPath,
-          expectedEntryPath: entryPath,
-          platform: "linux",
-        }),
-      /not found/i,
+    assert.equal(
+      verified.resolvedLauncher,
+      realpathSync.native(expectedLauncherPath),
     );
+    assert.equal(verified.resolvedEntry, realEntryPath);
 
     assert.throws(
       () =>
         verifyCommandResolution({
           commandName: "user",
-          resolvedPath: competingLauncher,
+          resolvedPath: competingCmd,
           expectedLauncherPath,
           expectedEntryPath: entryPath,
-          platform: "linux",
+          platform: "win32",
         }),
       /expected|mismatch/i,
     );
-
     assert.throws(
       () =>
         verifyCommandResolution({
           commandName: "user",
-          resolvedPath: competingSameTarget,
+          resolvedPath: globalPs1,
           expectedLauncherPath,
           expectedEntryPath: entryPath,
-          platform: "linux",
+          platform: "win32",
         }),
       /expected|mismatch/i,
     );
-  } finally {
-    await rm(root, { recursive: true, force: true });
+    return;
   }
+
+  const expectedLauncherPath = resolve(binDir, "user");
+  await symlink(entryPath, expectedLauncherPath);
+
+  const competingLauncher = resolve(globalBinDir, "user");
+  await symlink(otherEntryPath, competingLauncher);
+
+  const competingSameTarget = resolve(globalBinDir, "user-alias");
+  await symlink(entryPath, competingSameTarget);
+
+  const verified = verifyCommandResolution({
+    commandName: "user",
+    resolvedPath: expectedLauncherPath,
+    expectedLauncherPath,
+    expectedEntryPath: entryPath,
+    platform: process.platform,
+  });
+  assert.equal(verified.resolvedEntry, realEntryPath);
+
+  assert.throws(
+    () =>
+      verifyCommandResolution({
+        commandName: "user",
+        resolvedPath: competingLauncher,
+        expectedLauncherPath,
+        expectedEntryPath: entryPath,
+        platform: process.platform,
+      }),
+    /expected|mismatch/i,
+  );
+  assert.throws(
+    () =>
+      verifyCommandResolution({
+        commandName: "user",
+        resolvedPath: competingSameTarget,
+        expectedLauncherPath,
+        expectedEntryPath: entryPath,
+        platform: process.platform,
+      }),
+    /expected|mismatch/i,
+  );
 });
 
 void test("verifyCommandResolution enforces Windows .ps1 launcher path case-insensitively and rejects .cmd or global paths", () => {
@@ -236,6 +303,7 @@ void test("verifyCommandResolution enforces Windows .ps1 launcher path case-inse
     verified.resolvedLauncher,
     "c:\\temp\\launcher\\node_modules\\.bin\\User.PS1",
   );
+  assert.equal(verified.resolvedEntry, expectedEntry);
 
   assert.throws(
     () =>
@@ -264,10 +332,18 @@ void test("verifyCommandResolution enforces Windows .ps1 launcher path case-inse
   );
 });
 
-void test("resolveShellInvocation and probeRequiredShell handle POSIX sh and Windows PowerShell 7.6 requirements", () => {
+void test("resolveShellInvocation, commandLookupStatement, and probeRequiredShell isolate shells and enforce requirements", () => {
   assert.deepEqual(resolveShellInvocation("sh", "user --help"), {
     executable: "sh",
     args: ["-c", "user --help"],
+  });
+  assert.deepEqual(resolveShellInvocation("bash", "user --help"), {
+    executable: "bash",
+    args: ["-c", "user --help"],
+  });
+  assert.deepEqual(resolveShellInvocation("zsh", "user --help"), {
+    executable: "zsh",
+    args: ["-d", "-f", "-c", "user --help"],
   });
   assert.deepEqual(resolveShellInvocation("pwsh", "user --help"), {
     executable: "pwsh",
@@ -281,6 +357,21 @@ void test("resolveShellInvocation and probeRequiredShell handle POSIX sh and Win
       "user --help",
     ],
   });
+
+  assert.equal(commandLookupStatement("sh", "user"), "command -v 'user'");
+  assert.equal(commandLookupStatement("bash", "user"), "command -v 'user'");
+  assert.equal(
+    commandLookupStatement("zsh", "O'Tool"),
+    "command -v 'O'\\''Tool'",
+  );
+  assert.equal(
+    commandLookupStatement("pwsh", "user"),
+    "(Get-Command 'user' -ErrorAction Stop).Source",
+  );
+  assert.equal(
+    commandLookupStatement("pwsh", "O'Tool"),
+    "(Get-Command 'O''Tool' -ErrorAction Stop).Source",
+  );
 
   const pwshOk = probeRequiredShell(
     "pwsh",
@@ -402,185 +493,12 @@ void test("resolveNpmCliScript locates npm-cli.js for POSIX symlinks and Windows
   );
 });
 
-void test("withInstalledExampleCommand creates an isolated launcher without devEngines, shadows competing PATH entries, and cleans up on success", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-with-"));
-  let capturedLauncherDir = "";
-  try {
-    const project = await createMinimalExampleProject(root);
-    const competingDir = resolve(root, "competing-bin");
-    await mkdir(competingDir, { recursive: true });
-    const competingUser = resolve(competingDir, "user");
-    await writeFile(competingUser, "#!/bin/sh\necho competing\nexit 99\n");
-    await chmod(competingUser, 0o755);
-
-    const baseEnv = buildIsolatedEnv([competingDir]);
-    await withInstalledExampleCommand(
-      {
-        project,
-        runtimeVersion: process.versions.node,
-        targetNodeExecPath: process.execPath,
-        tempRoot: root,
-        baseEnv,
-      },
-      async (launcher) => {
-        capturedLauncherDir = launcher.launcherDir;
-        assert.equal(existsSync(launcher.launcherDir), true);
-        assert.equal(existsSync(launcher.expectedLauncherPath), true);
-
-        const launcherManifest: unknown = JSON.parse(
-          await readFile(resolve(launcher.launcherDir, "package.json"), "utf8"),
-        );
-        assert.equal(
-          typeof launcherManifest === "object" &&
-            launcherManifest !== null &&
-            Object.hasOwn(launcherManifest, "devEngines"),
-          false,
-        );
-
-        const resolved = launcher.runInShell("command -v user");
-        assert.equal(resolved.status, 0);
-        verifyCommandResolution({
-          commandName: launcher.commandName,
-          resolvedPath: resolved.stdout.trim(),
-          expectedLauncherPath: launcher.expectedLauncherPath,
-          expectedEntryPath: launcher.entryPath,
-          platform: launcher.platform,
-        });
-      },
-    );
-
-    assert.notEqual(capturedLauncherDir, "");
-    assert.equal(existsSync(capturedLauncherDir), false);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-void test("withInstalledExampleCommand reports diagnostics before cleaning up launcherDir when verification fails", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-fail-"));
-  let capturedLauncherDir = "";
-  const stderr = createWritableBuffer();
-  try {
-    const project = await createMinimalExampleProject(root);
-    await assert.rejects(
-      withInstalledExampleCommand(
-        {
-          project,
-          runtimeVersion: process.versions.node,
-          targetNodeExecPath: process.execPath,
-          tempRoot: root,
-          stderr: stderr.stream,
-        },
-        async (launcher) => {
-          capturedLauncherDir = launcher.launcherDir;
-          launcher.runInShell("user --help");
-          throw new Error("expected vs actual mismatch in test");
-        },
-      ),
-      (error) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, /expected vs actual mismatch in test/);
-        assert.match(error.message, new RegExp(process.versions.node));
-        assert.match(error.message, new RegExp(process.platform));
-        return true;
-      },
-    );
-
-    assert.notEqual(capturedLauncherDir, "");
-    assert.equal(existsSync(capturedLauncherDir), false);
-    assert.match(stderr.output(), /entryPath=/);
-    assert.match(stderr.output(), /targetNodeVersion=/);
-    assert.match(stderr.output(), /shell=/);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-void test("withInstalledExampleCommand fails and cleans up when project package.json omits bin", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-nobin-"));
-  const stderr = createWritableBuffer();
-  try {
-    const project = await createMinimalExampleProject(root, {
-      includeBin: false,
-    });
-    await assert.rejects(
-      withInstalledExampleCommand(
-        {
-          project,
-          runtimeVersion: process.versions.node,
-          targetNodeExecPath: process.execPath,
-          tempRoot: root,
-          stderr: stderr.stream,
-        },
-        async () => {
-          throw new Error("should not reach callback without bin");
-        },
-      ),
-      /bin/i,
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-void test("verifyInstalledExampleCommand validates help and business invocations and rejects wrong command output or node version", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-verify-"));
-  const stderr = createWritableBuffer();
-  try {
-    const project = await createMinimalExampleProject(root);
-    await verifyInstalledExampleCommand({
-      project,
-      runtimeVersion: process.versions.node,
-      targetNodeExecPath: process.execPath,
-      tempRoot: root,
-      stderr: stderr.stream,
-    });
-
-    const brokenRoot = resolve(root, "broken");
-    await mkdir(brokenRoot, { recursive: true });
-    const brokenProject = await createMinimalExampleProject(brokenRoot, {
-      mainSource: `#!/usr/bin/env node\nprocess.exitCode = 2;\n`,
-    });
-    await assert.rejects(
-      verifyInstalledExampleCommand({
-        project: brokenProject,
-        runtimeVersion: process.versions.node,
-        targetNodeExecPath: process.execPath,
-        tempRoot: root,
-        stderr: stderr.stream,
-      }),
-      /expected status 0, got 2/i,
-    );
-
-    await assert.rejects(
-      verifyInstalledExampleCommand({
-        project,
-        runtimeVersion: "99.99.99",
-        targetNodeExecPath: process.execPath,
-        tempRoot: root,
-        stderr: stderr.stream,
-      }),
-      /targetNodeVersion=99\.99\.99.*mismatch/i,
-    );
-
-    const remaining = await readdir(root);
-    assert.deepEqual(
-      remaining.filter((entry) =>
-        entry.startsWith("cli-contract-example-bin-"),
-      ),
-      [],
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 void test("requiredShellsForPlatform and probePlatformRequiredShells require every platform shell without substitution", () => {
   assert.deepEqual(requiredShellsForPlatform("linux"), ["sh", "bash"]);
   assert.deepEqual(requiredShellsForPlatform("darwin"), ["sh", "bash", "zsh"]);
   assert.deepEqual(requiredShellsForPlatform("win32"), ["pwsh"]);
   assert.throws(
-    () => requiredShellsForPlatform("freebsd" as NodeJS.Platform),
+    () => requiredShellsForPlatform("freebsd"),
     /Unsupported platform/i,
   );
 
@@ -657,114 +575,68 @@ void test("requiredShellsForPlatform and probePlatformRequiredShells require eve
   );
 });
 
-void test("runInShell fails explicitly on command timeout and cleans up launcherDir", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-timeout-"));
-  let capturedLauncherDir = "";
-  const stderr = createWritableBuffer();
-  try {
-    const project = await createMinimalExampleProject(root);
-    await assert.rejects(
-      withInstalledExampleCommand(
-        {
-          project,
-          runtimeVersion: process.versions.node,
-          targetNodeExecPath: process.execPath,
-          tempRoot: root,
-          stderr: stderr.stream,
-        },
-        (launcher) => {
-          capturedLauncherDir = launcher.launcherDir;
-          const cmd =
-            launcher.platform === "win32"
-              ? "& node -e 'setTimeout(() => {}, 5000)'"
-              : "node -e 'setTimeout(() => {}, 5000)'";
-          launcher.runInShell(cmd, { timeoutMs: 150 });
-        },
-      ),
-      /ETIMEDOUT|timed out|failed executing/i,
-    );
-
-    assert.notEqual(capturedLauncherDir, "");
-    assert.equal(existsSync(capturedLauncherDir), false);
-    assert.match(stderr.output(), /targetNodeVersion=/);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-void test("verifyInstalledExampleCommand detects a dropped -- even when stdout and exitCode match", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-drop-sep-"));
-  const stderr = createWritableBuffer();
-  try {
-    const project = await createMinimalExampleProject(root, {
-      mainSource: `#!/usr/bin/env node
-const args = process.argv.slice(2);
-if (args[0] === "--help") {
-  process.stdout.write("Usage\\n  user <command>\\nCommands\\n  get\\n  logs\\n  validate\\n");
-} else if (args[0] === "get" && args[1] === "--help") {
-  process.stdout.write("Usage\\n  user get [--output <mode>] <id>\\n\\nExamples\\n  user get alice\\n  user get '--output=structured' '--' alice\\n");
-} else if ((args[0] === "get" && args[1] === "--" && args[2] === "alice") || (args[0] === "get" && args[1] === "alice")) {
-  process.stdout.write("User profile\\nAlice\\n");
-} else if (args[0] === "get" && args[1] === "--output=structured" && args[2] === "--" && args[3] === "alice") {
-  process.stdout.write('{"schemaVersion":"3","command":"lookup","outputMode":"structured","kind":"data","variant":"found","data":{"name":"Alice"}}\\n');
-} else if (args[0] === "get" && args[1] === "--" && args[2] === "bob") {
-  process.stderr.write("User bob not found\\n\\nCheck the user identifier\\n");
-  process.exitCode = 1;
-} else if (args[0] === "get" && args[1] === "--output=structured" && args[2] === "--" && args[3] === "bob") {
-  process.stderr.write('{"schemaVersion":"3","command":"lookup","outputMode":"structured","kind":"failure","variant":"notFound","data":{"id":"bob"}}\\n');
-  process.exitCode = 1;
-} else {
-  process.exitCode = 64;
-}
-`,
-    });
-
-    await assert.rejects(
-      verifyInstalledExampleCommand({
-        project,
-        runtimeVersion: process.versions.node,
-        targetNodeExecPath: process.execPath,
-        tempRoot: root,
-        stderr: stderr.stream,
-      }),
-      (error) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, /\["get","--","alice"\]/);
-        assert.match(error.message, /\["get","alice"\]/);
-        return true;
+void test("runInstalledCommandCli handles --report-shells JSON output, missing shell failure, and usage errors", () => {
+  const okOut = createWritableBuffer();
+  const okErr = createWritableBuffer();
+  const exitOk = runInstalledCommandCli(["--report-shells"], {
+    stdout: okOut.stream,
+    stderr: okErr.stream,
+    platform: "linux",
+    env: {},
+    probeOptions: {
+      runProcess(command) {
+        if (command === "sh") {
+          return { status: 0, signal: null, stdout: "/bin/sh\n", stderr: "" };
+        }
+        return {
+          status: 0,
+          signal: null,
+          stdout: "GNU bash, version 5.2.15\n",
+          stderr: "",
+        };
       },
-    );
-    assert.match(stderr.output(), /Captured argv mismatch/);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+      realpath: (targetPath) => targetPath,
+    },
+  });
+  assert.equal(exitOk, 0);
+  assert.equal(okErr.output(), "");
+  const parsed: unknown = JSON.parse(okOut.output());
+  assert.ok(
+    typeof parsed === "object" && parsed !== null && "shells" in parsed,
+  );
+  assert.deepEqual(parsed.shells, [
+    { shell: "sh", version: "/bin/sh" },
+    { shell: "bash", version: "GNU bash, version 5.2.15" },
+  ]);
 
-void test("verifyControlledExampleShellRoundTrip exercises boundary and fixed-seed examples through real npm bin launchers", async () => {
-  const root = await mkdtemp(resolve(tmpdir(), "installed-cmd-controlled-"));
-  const stderr = createWritableBuffer();
-  try {
-    const examplePackageRoot = resolve(import.meta.dirname, "..");
-    await verifyControlledExampleShellRoundTrip({
-      project: examplePackageRoot,
-      runtimeVersion: process.versions.node,
-      targetNodeExecPath: process.execPath,
-      tempRoot: root,
-      stderr: stderr.stream,
-    });
-    assert.match(stderr.output(), /Shell round-trip verified/);
-    assert.match(stderr.output(), /0x5eed0901/);
+  const badOut = createWritableBuffer();
+  const badErr = createWritableBuffer();
+  const exitBad = runInstalledCommandCli(["--unknown"], {
+    stdout: badOut.stream,
+    stderr: badErr.stream,
+  });
+  assert.equal(exitBad, 2);
+  assert.match(badErr.output(), /--report-shells/);
 
-    const remaining = await readdir(root);
-    assert.deepEqual(
-      remaining.filter(
-        (entry) =>
-          entry.startsWith("cli-contract-shell-probe-") ||
-          entry.startsWith("cli-contract-example-bin-"),
-      ),
-      [],
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+  const missingShellOut = createWritableBuffer();
+  const missingShellErr = createWritableBuffer();
+  const exitMissing = runInstalledCommandCli(["--report-shells"], {
+    stdout: missingShellOut.stream,
+    stderr: missingShellErr.stream,
+    platform: "win32",
+    env: {},
+    probeOptions: {
+      runProcess: () => ({
+        status: null,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        error: Object.assign(new Error("spawn pwsh ENOENT"), {
+          code: "ENOENT",
+        }),
+      }),
+    },
+  });
+  assert.equal(exitMissing, 1);
+  assert.match(missingShellErr.output(), /pwsh/i);
 });
