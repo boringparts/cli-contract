@@ -1737,3 +1737,111 @@ void test("rejects invalid scopes, CLI/env conflicts, missing runtime artifacts,
     assert.doesNotMatch(cliResult.stdout, /pnpm pack/i);
   }
 });
+
+void test("supports --plan-only for --pack-dir without invoking consumer checks or re-packing", async (t) => {
+  const scratchRoot = await mkdtemp(
+    resolve(tmpdir(), "verify-packed-release-plan-only-"),
+  );
+  t.after(async () => {
+    await rm(scratchRoot, { recursive: true, force: true });
+  });
+
+  const workspaceDir = await createFixtureWorkspace(scratchRoot);
+  const builtTarball = await packFixtureTarball(
+    workspaceDir,
+    resolve(scratchRoot, "built"),
+  );
+  const { sri } = await computeSha256(builtTarball);
+  const tarballFilename = basename(builtTarball);
+
+  const validPackDir = resolve(scratchRoot, "valid-pack-dir");
+  const packedFile = await createPackDir(
+    validPackDir,
+    {
+      version: 1,
+      plan: [
+        [
+          {
+            kind: "publish",
+            name: corePackage,
+            version: defaultVersion,
+            tarball: {
+              path: `packages/${tarballFilename}`,
+              integrity: sri,
+            },
+          },
+        ],
+      ],
+    },
+    builtTarball,
+    tarballFilename,
+  );
+
+  const tempRoot = resolve(scratchRoot, "temp-root");
+  await mkdir(tempRoot, { recursive: true });
+  const recorded: RecordedCommand[] = [];
+  const stdout = createTextRecorder();
+  const stderr = createTextRecorder();
+
+  const summary = await verifyPackedRelease({
+    args: ["--pack-dir", validPackDir, "--plan-only"],
+    cwd: workspaceDir,
+    repositoryRoot: workspaceDir,
+    tempRoot,
+    env: {},
+    runtimeMetadata: testRuntimeMetadata,
+    stdout: stdout.stream,
+    stderr: stderr.stream,
+    runCommand: (command, args, cwd) => {
+      recorded.push({ command, args, cwd });
+      return "";
+    },
+  });
+
+  assert.equal(summary.planOnly, true);
+  assert.equal(summary.package.tarball, packedFile);
+  assert.equal(summary.package.version, defaultVersion);
+  assert.equal(summary.package.consumerTypesVerified, false);
+  assert.deepEqual(summary.package.runtimes, []);
+  assert.equal(recorded.length, 0);
+  assert.deepEqual(await readdir(tempRoot), []);
+
+  const emptyPlanDir = resolve(scratchRoot, "empty-plan-dir");
+  await createPackDir(emptyPlanDir, { version: 1, plan: [] });
+  await assert.rejects(
+    () =>
+      verifyPackedRelease({
+        args: ["--pack-dir", emptyPlanDir, "--plan-only"],
+        cwd: workspaceDir,
+        repositoryRoot: workspaceDir,
+        tempRoot,
+        env: {},
+        runtimeMetadata: testRuntimeMetadata,
+        stderr: createTextRecorder().stream,
+        runCommand: () => "",
+      }),
+    /no consumable Changesets publish plan/i,
+  );
+
+  for (const invalidArgs of [
+    ["--plan-only"],
+    ["--tarball", builtTarball, "--plan-only"],
+    ["--pack-dir", validPackDir, "--scope", "package", "--plan-only"],
+    ["--pack-dir", validPackDir, "--plan-only", "--plan-only"],
+  ]) {
+    await assert.rejects(
+      () =>
+        verifyPackedRelease({
+          args: invalidArgs,
+          cwd: workspaceDir,
+          repositoryRoot: workspaceDir,
+          tempRoot,
+          env: {},
+          runtimeMetadata: testRuntimeMetadata,
+          stderr: createTextRecorder().stream,
+          runCommand: () => "",
+        }),
+      /--plan-only|Usage/i,
+    );
+  }
+});
