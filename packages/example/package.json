@@ -19,6 +19,7 @@
     "start": "node src/main.ts",
     "test": "node --test test/*.test.ts",
     "test:e2e": "node --test test/*.e2e.ts",
+    "test:scripts": "node --conditions=source --test scripts/*.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit --pretty false",
     "verify:published": "node --conditions=source scripts/verify-consumer.ts --published"
   },
