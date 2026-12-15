@@ -5,6 +5,10 @@ import path, { basename, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 
 import {
+  assertRegularTarball,
+  packCandidateTarball,
+} from "./pack-candidate.ts";
+import {
   executePreparedCommand,
   isPathWithinDirectory,
   isRecord,
@@ -30,9 +34,12 @@ export interface WritableOutput {
   write(chunk: string | Uint8Array): boolean;
 }
 
+export type VerifyScope = "all" | "package" | "runtime";
+
 export interface VerifyPackedReleaseOptions {
   readonly args?: readonly string[];
   readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly repositoryRoot?: string;
   readonly tempRoot?: string;
   readonly runtimeMetadata?: RuntimeMetadata;
@@ -42,11 +49,13 @@ export interface VerifyPackedReleaseOptions {
 }
 
 export interface PackedReleaseSummary {
+  readonly scope: VerifyScope;
   readonly package: {
     readonly name: string;
     readonly version: string;
     readonly tarball: string;
-    readonly runtimes: readonly [string, string];
+    readonly runtimes: readonly string[];
+    readonly consumerTypesVerified: boolean;
   };
 }
 
@@ -64,19 +73,33 @@ type ReleaseSource =
       readonly sha256?: string;
     };
 
+interface VerificationRequest {
+  readonly scope: VerifyScope;
+  readonly source: ReleaseSource;
+}
+
 const usageMessage =
-  "Usage: pnpm product:verify [-- --pack-dir <Changesets pack-dir> | --tarball <file.tgz> [--sha256 <sri-or-hex>]]";
+  "Usage: pnpm product:verify [-- [--pack-dir <Changesets pack-dir> | --tarball <file.tgz> [--sha256 <sri-or-hex>]] [--scope <all|package|runtime>]]";
+
+const verifyEnvKeys = {
+  packDir: "CLI_CONTRACT_VERIFY_PACK_DIR",
+  tarball: "CLI_CONTRACT_VERIFY_TARBALL",
+  sha256: "CLI_CONTRACT_VERIFY_SHA256",
+  scope: "CLI_CONTRACT_VERIFY_SCOPE",
+} as const;
 
 /**
  * Verifies a packed `@boringparts/cli-contract` release tarball against archive
  * invariants, the standalone TypeScript consumer matrix, and both supported
  * Node.js runtime baselines. Without `--pack-dir` or `--tarball`, packs the
- * workspace package once with `pnpm pack` into a temporary directory.
+ * workspace package once with `pnpm pack` into a temporary directory unless
+ * `--scope runtime` requires an explicit candidate artifact.
  */
 export async function verifyPackedRelease(
   options: VerifyPackedReleaseOptions = {},
 ): Promise<PackedReleaseSummary> {
   const args = options.args ?? process.argv.slice(2);
+  const env = options.env ?? process.env;
   const root = options.repositoryRoot ?? repositoryRoot;
   const cwd = options.cwd ?? process.cwd();
   const tempRoot = options.tempRoot ?? tmpdir();
@@ -84,7 +107,9 @@ export async function verifyPackedRelease(
   const stdout = options.stdout ?? process.stdout;
   const stderr = options.stderr ?? process.stderr;
 
-  const source = parseReleaseSource(args, cwd);
+  const { scope, source } = parseVerificationRequest(args, env, cwd);
+  const runPackageChecks = scope === "all" || scope === "package";
+  const runRuntimeChecks = scope === "all" || scope === "runtime";
   const generatedPackDirectory =
     source.kind === "pack"
       ? await mkdtemp(resolve(tempRoot, "cli-contract-pack-"))
@@ -94,7 +119,9 @@ export async function verifyPackedRelease(
   try {
     const runtimeMetadata =
       options.runtimeMetadata ?? (await readRuntimeMetadata(root, corePackage));
-    const expectedLicense = await readFile(resolve(root, "LICENSE"), "utf8");
+    const expectedLicense = runPackageChecks
+      ? await readFile(resolve(root, "LICENSE"), "utf8")
+      : undefined;
 
     const packed = await resolvePackedRelease(
       source,
@@ -109,54 +136,59 @@ export async function verifyPackedRelease(
       },
     );
 
-    stderr.write("Verifying the standalone TypeScript 6/7 consumer matrix\n");
-    const typecheckOutput = executeCommand(
-      "pnpm",
-      ["consumer:types", "--", "--tarball", packed.tarball],
-      root,
-    );
-    if (typecheckOutput.length > 0) stdout.write(typecheckOutput);
-
-    for (const runtimeVersion of [
-      runtimeMetadata.minimumRuntime,
-      runtimeMetadata.workspaceRuntime,
-    ]) {
-      stderr.write(
-        `Verifying real-process example consumption of the packed artifact on Node ${runtimeVersion}\n`,
-      );
-      const exampleOutput = executeCommand(
+    if (runPackageChecks) {
+      stderr.write("Verifying the standalone TypeScript 6/7 consumer matrix\n");
+      const typecheckOutput = executeCommand(
         "pnpm",
-        [
-          "--filter",
-          "@cli-contract/example",
-          "release:verify",
-          "--",
-          "--tarball",
-          packed.tarball,
-          "--node-version",
-          runtimeVersion,
-        ],
+        ["consumer:types", "--", "--tarball", packed.tarball],
         root,
       );
-      if (exampleOutput.length > 0) stdout.write(exampleOutput);
+      if (typecheckOutput.length > 0) stdout.write(typecheckOutput);
+    }
+
+    const verifiedRuntimes: string[] = [];
+    if (runRuntimeChecks) {
+      for (const runtimeVersion of [
+        runtimeMetadata.minimumRuntime,
+        runtimeMetadata.workspaceRuntime,
+      ]) {
+        stderr.write(
+          `Verifying real-process example consumption of the packed artifact on Node ${runtimeVersion}\n`,
+        );
+        const exampleOutput = executeCommand(
+          "pnpm",
+          [
+            "--filter",
+            "@cli-contract/example",
+            "release:verify",
+            "--",
+            "--tarball",
+            packed.tarball,
+            "--node-version",
+            runtimeVersion,
+          ],
+          root,
+        );
+        if (exampleOutput.length > 0) stdout.write(exampleOutput);
+        verifiedRuntimes.push(runtimeVersion);
+      }
     }
 
     const summary: PackedReleaseSummary = {
+      scope,
       package: {
         name: corePackage,
         version: packed.version,
         tarball: packed.tarball,
-        runtimes: [
-          runtimeMetadata.minimumRuntime,
-          runtimeMetadata.workspaceRuntime,
-        ],
+        runtimes: verifiedRuntimes,
+        consumerTypesVerified: runPackageChecks,
       },
     };
     stdout.write(`${JSON.stringify(summary)}\n`);
     return summary;
   } catch (error) {
     stderr.write(
-      `Artifact verification context: platform=${process.platform} (${osRelease()}), node=${process.versions.node}, source=${source.kind}, tarball=${resolvedTarball ?? "unresolved"}\n`,
+      `Artifact verification context: platform=${process.platform} (${osRelease()}), node=${process.versions.node}, source=${source.kind}, scope=${scope}, tarball=${resolvedTarball ?? "unresolved"}\n`,
     );
     throw error;
   } finally {
@@ -174,30 +206,98 @@ function readFlagValue(values: readonly string[], index: number): string {
   return value;
 }
 
-function parseReleaseSource(
+function readOptionalEnvValue(
+  env: NodeJS.ProcessEnv,
+  name: string,
+): string | undefined {
+  if (!Object.hasOwn(env, name)) return undefined;
+  const raw = env[name];
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    throw new Error(`Environment variable ${name} cannot be empty`);
+  }
+  return trimmed;
+}
+
+function resolveCliOrEnvOption(
+  cliValue: string | undefined,
+  envValue: string | undefined,
+  cliFlag: string,
+  envName: string,
+): string | undefined {
+  if (cliValue !== undefined && envValue !== undefined) {
+    throw new Error(
+      `Conflicting verification inputs: both ${cliFlag} and ${envName} were provided`,
+    );
+  }
+  return cliValue ?? envValue;
+}
+
+function parseVerifyScope(rawScope: string): VerifyScope {
+  if (rawScope === "all" || rawScope === "package" || rawScope === "runtime") {
+    return rawScope;
+  }
+  throw new Error(
+    `Invalid verification scope "${rawScope}"; expected all, package, or runtime`,
+  );
+}
+
+function parseVerificationRequest(
   args: readonly string[],
+  env: NodeJS.ProcessEnv,
   cwd: string,
-): ReleaseSource {
+): VerificationRequest {
   const values = args[0] === "--" ? args.slice(1) : args;
-  let rawPackDir: string | undefined;
-  let rawTarball: string | undefined;
-  let sha256: string | undefined;
+  let cliPackDir: string | undefined;
+  let cliTarball: string | undefined;
+  let cliSha256: string | undefined;
+  let cliScope: string | undefined;
 
   for (let index = 0; index < values.length; index++) {
     const flag = values[index];
     if (flag === "--pack-dir") {
-      if (rawPackDir !== undefined) throw new Error(usageMessage);
-      rawPackDir = readFlagValue(values, index++);
+      if (cliPackDir !== undefined) throw new Error(usageMessage);
+      cliPackDir = readFlagValue(values, index++);
     } else if (flag === "--tarball") {
-      if (rawTarball !== undefined) throw new Error(usageMessage);
-      rawTarball = readFlagValue(values, index++);
+      if (cliTarball !== undefined) throw new Error(usageMessage);
+      cliTarball = readFlagValue(values, index++);
     } else if (flag === "--sha256") {
-      if (sha256 !== undefined) throw new Error(usageMessage);
-      sha256 = readFlagValue(values, index++);
+      if (cliSha256 !== undefined) throw new Error(usageMessage);
+      cliSha256 = readFlagValue(values, index++);
+    } else if (flag === "--scope") {
+      if (cliScope !== undefined) throw new Error(usageMessage);
+      cliScope = readFlagValue(values, index++);
     } else {
       throw new Error(usageMessage);
     }
   }
+
+  const rawPackDir = resolveCliOrEnvOption(
+    cliPackDir,
+    readOptionalEnvValue(env, verifyEnvKeys.packDir),
+    "--pack-dir",
+    verifyEnvKeys.packDir,
+  );
+  const rawTarball = resolveCliOrEnvOption(
+    cliTarball,
+    readOptionalEnvValue(env, verifyEnvKeys.tarball),
+    "--tarball",
+    verifyEnvKeys.tarball,
+  );
+  const sha256 = resolveCliOrEnvOption(
+    cliSha256,
+    readOptionalEnvValue(env, verifyEnvKeys.sha256),
+    "--sha256",
+    verifyEnvKeys.sha256,
+  );
+  const rawScope = resolveCliOrEnvOption(
+    cliScope,
+    readOptionalEnvValue(env, verifyEnvKeys.scope),
+    "--scope",
+    verifyEnvKeys.scope,
+  );
+  const scope = parseVerifyScope(rawScope ?? "all");
 
   if (rawPackDir !== undefined && rawTarball !== undefined) {
     throw new Error(usageMessage);
@@ -205,24 +305,43 @@ function parseReleaseSource(
   if (sha256 !== undefined && rawTarball === undefined) {
     throw new Error(usageMessage);
   }
+  if (scope === "runtime") {
+    if (rawPackDir === undefined && rawTarball === undefined) {
+      throw new Error(
+        'Verification scope "runtime" requires an explicit candidate artifact (--tarball with --sha256, or --pack-dir)',
+      );
+    }
+    if (rawTarball !== undefined && sha256 === undefined) {
+      throw new Error(
+        `Verification scope "runtime" requires --sha256 (or ${verifyEnvKeys.sha256}) when verifying --tarball`,
+      );
+    }
+  }
+
   if (rawPackDir !== undefined) {
-    return { kind: "pack-dir", packDirectory: resolve(cwd, rawPackDir) };
+    return {
+      scope,
+      source: { kind: "pack-dir", packDirectory: resolve(cwd, rawPackDir) },
+    };
   }
   if (rawTarball !== undefined) {
     if (sha256 !== undefined) validateSha256DigestFormat(sha256);
     return {
-      kind: "tarball",
-      tarball: resolve(cwd, rawTarball),
-      ...(sha256 === undefined ? {} : { sha256 }),
+      scope,
+      source: {
+        kind: "tarball",
+        tarball: resolve(cwd, rawTarball),
+        ...(sha256 === undefined ? {} : { sha256 }),
+      },
     };
   }
-  return { kind: "pack" };
+  return { scope, source: { kind: "pack" } };
 }
 
 async function resolvePackedRelease(
   source: ReleaseSource,
   generatedPackDirectory: string | undefined,
-  expectedLicense: string,
+  expectedLicense: string | undefined,
   expectedEnginesNode: string,
   root: string,
   executeCommand: CommandRunner,
@@ -259,54 +378,27 @@ async function resolvePackedRelease(
     throw new Error("Missing temporary pack destination directory");
   }
 
-  const output = executeCommand(
-    "pnpm",
-    [
-      "--filter",
-      corePackage,
-      "pack",
-      "--pack-destination",
-      generatedPackDirectory,
-    ],
-    root,
-  );
-  if (output.length > 0) stdout.write(output);
-
-  const entries = await readdir(generatedPackDirectory);
-  if (entries.length !== 1 || entries[0] === undefined) {
-    throw new Error(
-      `Expected pnpm pack to produce exactly one tarball in ${generatedPackDirectory}, found ${entries.length}`,
-    );
-  }
-  const tarball = resolve(generatedPackDirectory, entries[0]);
-  onTarballResolved(tarball);
-  await assertRegularTarball(tarball, "Packed");
+  const packed = await packCandidateTarball({
+    outDir: generatedPackDirectory,
+    packageName: corePackage,
+    repositoryRoot: root,
+    runCommand: executeCommand,
+    stdout,
+    requireEmptyOutDir: false,
+  });
+  onTarballResolved(packed.tarballPath);
   const version = await inspectTarball(
-    tarball,
+    packed.tarballPath,
     corePackage,
     expectedLicense,
     expectedEnginesNode,
   );
-  return { tarball, version };
-}
-
-async function assertRegularTarball(
-  tarball: string,
-  label: string,
-): Promise<void> {
-  const status = await lstat(tarball);
-  if (
-    !status.isFile() ||
-    status.isSymbolicLink() ||
-    !tarball.endsWith(".tgz")
-  ) {
-    throw new Error(`${label} tarball is not a regular tgz file: ${tarball}`);
-  }
+  return { tarball: packed.tarballPath, version };
 }
 
 async function readPackedRelease(
   packDirectory: string,
-  expectedLicense: string,
+  expectedLicense: string | undefined,
   expectedEnginesNode: string,
   onTarballResolved: (tarball: string) => void,
 ): Promise<PackedRelease> {
@@ -476,7 +568,7 @@ async function verifySha256Digest(
 async function inspectTarball(
   tarball: string,
   expectedName: string,
-  expectedLicense: string,
+  expectedLicense: string | undefined,
   expectedEnginesNode: string,
 ): Promise<string> {
   const archive = await readTarArchive(tarball);
@@ -488,32 +580,34 @@ async function inspectTarball(
   verifyManifestMetadata(manifest, expectedName, expectedEnginesNode);
   verifyManifestTargets(manifest, entries);
   const version = requiredString(manifest, "version", "artifact package.json");
-  verifyPublicSourceLinks(archive, tarball, version, manifest, entries);
-  const readme = readArchiveText(archive, "README.md", tarball);
-  if (
-    readme.trim().length === 0 ||
-    !readme.includes("https://github.com/boringparts/cli-contract") ||
-    !readme.includes(
-      "https://github.com/boringparts/cli-contract/tree/main/packages/example",
-    )
-  ) {
-    throw new Error(
-      `Artifact README.md is missing repository or example links: ${tarball}`,
-    );
-  }
-  const license = readArchiveText(archive, "LICENSE", tarball);
-  if (license !== expectedLicense) {
-    throw new Error(
-      `Artifact LICENSE does not match the repository license: ${tarball}`,
-    );
-  }
-  if (
-    !license.includes("MIT License") ||
-    !license.includes("Copyright (c) 2026 boringparts")
-  ) {
-    throw new Error(
-      `Artifact LICENSE is missing MIT license content: ${tarball}`,
-    );
+  if (expectedLicense !== undefined) {
+    verifyPublicSourceLinks(archive, tarball, version, manifest, entries);
+    const readme = readArchiveText(archive, "README.md", tarball);
+    if (
+      readme.trim().length === 0 ||
+      !readme.includes("https://github.com/boringparts/cli-contract") ||
+      !readme.includes(
+        "https://github.com/boringparts/cli-contract/tree/main/packages/example",
+      )
+    ) {
+      throw new Error(
+        `Artifact README.md is missing repository or example links: ${tarball}`,
+      );
+    }
+    const license = readArchiveText(archive, "LICENSE", tarball);
+    if (license !== expectedLicense) {
+      throw new Error(
+        `Artifact LICENSE does not match the repository license: ${tarball}`,
+      );
+    }
+    if (
+      !license.includes("MIT License") ||
+      !license.includes("Copyright (c) 2026 boringparts")
+    ) {
+      throw new Error(
+        `Artifact LICENSE is missing MIT license content: ${tarball}`,
+      );
+    }
   }
   return version;
 }

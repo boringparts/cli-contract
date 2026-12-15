@@ -1,0 +1,208 @@
+name: Verify Artifact
+
+on:
+  workflow_call:
+    inputs:
+      artifact-source:
+        description: Artifact format produced by packaging (tarball or pack-dir)
+        required: true
+        type: string
+      artifact-id:
+        description: Immutable GitHub Actions artifact ID to verify across platforms
+        required: true
+        type: string
+      tarball-name:
+        description: Tarball filename when artifact-source is tarball
+        required: false
+        type: string
+        default: ""
+      tarball-sha256:
+        description: Expected sha256-<base64> or hex digest when artifact-source is tarball
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  verify-platform:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Configure git line endings on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          node-version-file: false
+          install: false
+          cache: true
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Ensure PowerShell 7.6 LTS on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $expectedVersionPattern = '^7\.6\.'
+          $existingPwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+          if ($existingPwsh) {
+            $existingVersion = (& $existingPwsh.Source -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()').Trim()
+            if ($existingVersion -match $expectedVersionPattern) {
+              Write-Host "Using preinstalled PowerShell $existingVersion at $($existingPwsh.Source)"
+              exit 0
+            }
+            Write-Host "Preinstalled PowerShell is $existingVersion; installing PowerShell 7.6.11 LTS"
+          }
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+            throw "Unsupported Windows architecture for pinned PowerShell 7.6.11 LTS install: $env:PROCESSOR_ARCHITECTURE"
+          }
+          $pwshDir = Join-Path $env:RUNNER_TEMP 'pwsh-7.6.11'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'PowerShell-7.6.11-win-x64.zip'
+          $url = 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/PowerShell-7.6.11-win-x64.zip'
+          $expectedHash = '6BE9B24D7675E053209E4C7A388F01524D95C8EB083523B45EE40523D91A463A'
+          Remove-Item -Path $pwshDir, $zipPath -Recurse -Force -ErrorAction SilentlyContinue
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "PowerShell 7.6.11 SHA-256 mismatch: expected $expectedHash, got $actualHash"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $pwshDir -Force
+          Remove-Item -Path $zipPath -Force
+          $pwshExe = Join-Path $pwshDir 'pwsh.exe'
+          $installedVersion = (& $pwshExe -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()').Trim()
+          if ($installedVersion -notmatch $expectedVersionPattern) {
+            throw "Installed PowerShell version check failed: got $installedVersion"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $pwshDir -Encoding utf8
+          Write-Host "Installed PowerShell $installedVersion to $pwshDir and prepended to GITHUB_PATH"
+      - name: Report OS, Node.js, and required shell versions
+        run: >-
+          node --conditions=source --input-type=module -e 'import { release } from "node:os"; import { probePlatformRequiredShells } from "./packages/example/scripts/installed-command.ts"; const shells = probePlatformRequiredShells(process.platform, process.env); console.log(JSON.stringify({ platform: process.platform, release: release(), arch: process.arch, node: process.versions.node, execPath: process.execPath, shells }));'
+      - name: Validate artifact inputs
+        env:
+          INPUT_ARTIFACT_SOURCE: ${{ inputs.artifact-source }}
+          INPUT_ARTIFACT_ID: ${{ inputs.artifact-id }}
+          INPUT_TARBALL_NAME: ${{ inputs.tarball-name }}
+          INPUT_TARBALL_SHA256: ${{ inputs.tarball-sha256 }}
+        run: >-
+          node --input-type=module -e 'const s=(process.env.INPUT_ARTIFACT_SOURCE||"").trim(), id=(process.env.INPUT_ARTIFACT_ID||"").trim(), tn=(process.env.INPUT_TARBALL_NAME||"").trim(), ts=(process.env.INPUT_TARBALL_SHA256||"").trim(); if(s!=="tarball"&&s!=="pack-dir") throw new Error("Invalid artifact-source: "+s); if(!id) throw new Error("Missing artifact-id"); if(s==="tarball"&&(!tn||!ts)) throw new Error("Missing tarball-name or tarball-sha256");'
+      - name: Download candidate artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ inputs.artifact-id }}
+          path: ${{ runner.temp }}/candidate-artifact
+      - name: Verify downloaded artifact files
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/candidate-artifact
+          INPUT_ARTIFACT_SOURCE: ${{ inputs.artifact-source }}
+          INPUT_TARBALL_NAME: ${{ inputs.tarball-name }}
+        run: >-
+          node --input-type=module -e 'import { lstatSync } from "node:fs"; import { resolve } from "node:path"; const dir = process.env.ARTIFACT_DIR || ""; const src = process.env.INPUT_ARTIFACT_SOURCE || ""; const target = src === "tarball" ? resolve(dir, process.env.INPUT_TARBALL_NAME || "") : resolve(dir, "publish-plan.json"); const stat = lstatSync(target); if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Missing downloaded artifact file: " + target); console.log("Verified downloaded artifact file: " + target);'
+      - name: Run Light Check
+        run: node --conditions=source scripts/task-gates.ts check
+      - name: Run Heavy Check (runtime verification, tarball)
+        if: inputs.artifact-source == 'tarball'
+        env:
+          CLI_CONTRACT_VERIFY_SCOPE: runtime
+          CLI_CONTRACT_VERIFY_TARBALL: ${{ runner.temp }}/candidate-artifact/${{ inputs.tarball-name }}
+          CLI_CONTRACT_VERIFY_SHA256: ${{ inputs.tarball-sha256 }}
+        run: node --conditions=source scripts/task-gates.ts check:heavy
+      - name: Run Heavy Check (runtime verification, pack-dir)
+        if: inputs.artifact-source == 'pack-dir'
+        env:
+          CLI_CONTRACT_VERIFY_SCOPE: runtime
+          CLI_CONTRACT_VERIFY_PACK_DIR: ${{ runner.temp }}/candidate-artifact
+        run: node --conditions=source scripts/task-gates.ts check:heavy
+
+  verify-package:
+    name: Verify package archive and TypeScript matrix (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          node-version-file: false
+          install: false
+          cache: true
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Validate artifact inputs
+        env:
+          INPUT_ARTIFACT_SOURCE: ${{ inputs.artifact-source }}
+          INPUT_ARTIFACT_ID: ${{ inputs.artifact-id }}
+          INPUT_TARBALL_NAME: ${{ inputs.tarball-name }}
+          INPUT_TARBALL_SHA256: ${{ inputs.tarball-sha256 }}
+        run: >-
+          node --input-type=module -e 'const s=(process.env.INPUT_ARTIFACT_SOURCE||"").trim(), id=(process.env.INPUT_ARTIFACT_ID||"").trim(), tn=(process.env.INPUT_TARBALL_NAME||"").trim(), ts=(process.env.INPUT_TARBALL_SHA256||"").trim(); if(s!=="tarball"&&s!=="pack-dir") throw new Error("Invalid artifact-source: "+s); if(!id) throw new Error("Missing artifact-id"); if(s==="tarball"&&(!tn||!ts)) throw new Error("Missing tarball-name or tarball-sha256");'
+      - name: Download candidate artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ inputs.artifact-id }}
+          path: ${{ runner.temp }}/candidate-artifact
+      - name: Verify downloaded artifact files
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/candidate-artifact
+          INPUT_ARTIFACT_SOURCE: ${{ inputs.artifact-source }}
+          INPUT_TARBALL_NAME: ${{ inputs.tarball-name }}
+        run: >-
+          node --input-type=module -e 'import { lstatSync } from "node:fs"; import { resolve } from "node:path"; const dir = process.env.ARTIFACT_DIR || ""; const src = process.env.INPUT_ARTIFACT_SOURCE || ""; const target = src === "tarball" ? resolve(dir, process.env.INPUT_TARBALL_NAME || "") : resolve(dir, "publish-plan.json"); const stat = lstatSync(target); if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Missing downloaded artifact file: " + target); console.log("Verified downloaded artifact file: " + target);'
+      - name: Run package archive and TypeScript consumer matrix (tarball)
+        if: inputs.artifact-source == 'tarball'
+        run: >-
+          pnpm product:verify --
+          --tarball "${{ runner.temp }}/candidate-artifact/${{ inputs.tarball-name }}"
+          --sha256 "${{ inputs.tarball-sha256 }}"
+          --scope package
+      - name: Run package archive and TypeScript consumer matrix (pack-dir)
+        if: inputs.artifact-source == 'pack-dir'
+        run: >-
+          pnpm product:verify --
+          --pack-dir "${{ runner.temp }}/candidate-artifact"
+          --scope package
+
+  summary:
+    name: Verify artifact summary
+    needs: [verify-platform, verify-package]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          node-version-file: false
+          install: false
+          cache: false
+      - name: Summarize platform and package verification results
+        env:
+          CI_SUMMARY_NEEDS_JSON: ${{ toJson(needs) }}
+        run: node --conditions=source scripts/verify-ci-summary.ts --require verify-platform --require verify-package

@@ -1369,3 +1369,371 @@ void test("parseTarArchive and readTarArchive preserve exact LF/CRLF bytes, supp
     );
   }
 });
+
+void test("supports package and runtime verification scopes via CLI flags and CLI_CONTRACT_VERIFY_* env vars", async (t) => {
+  const scratchRoot = await mkdtemp(
+    resolve(tmpdir(), "verify-packed-release-scopes-"),
+  );
+  t.after(async () => {
+    await rm(scratchRoot, { recursive: true, force: true });
+  });
+
+  const workspaceDir = await createFixtureWorkspace(scratchRoot);
+  const externalDir = resolve(scratchRoot, "external");
+  const tarball = await packFixtureTarball(workspaceDir, externalDir);
+  const { sri } = await computeSha256(tarball);
+
+  const tempRoot = resolve(scratchRoot, "temp-root");
+  await mkdir(tempRoot, { recursive: true });
+
+  // Case 1: --scope package runs static checks + TS matrix only (skips runtime consumer)
+  const packageRecorded: RecordedCommand[] = [];
+  const packageSummary = await verifyPackedRelease({
+    args: ["--tarball", tarball, "--sha256", sri, "--scope", "package"],
+    cwd: workspaceDir,
+    repositoryRoot: workspaceDir,
+    tempRoot,
+    env: {},
+    runtimeMetadata: testRuntimeMetadata,
+    stdout: createTextRecorder().stream,
+    stderr: createTextRecorder().stream,
+    runCommand: (command, args, cwd) => {
+      packageRecorded.push({ command, args, cwd });
+      return "";
+    },
+  });
+  assert.equal(packageSummary.scope, "package");
+  assert.equal(packageSummary.package.consumerTypesVerified, true);
+  assert.deepEqual(packageSummary.package.runtimes, []);
+  assert.deepEqual(packageRecorded, [
+    {
+      command: "pnpm",
+      args: ["consumer:types", "--", "--tarball", tarball],
+      cwd: workspaceDir,
+    },
+  ]);
+
+  // Case 2: runtime scope via env vars runs dual-Node example consumer only (skips TS matrix and repo LICENSE comparison)
+  await writeFile(
+    resolve(workspaceDir, "LICENSE"),
+    "Different CRLF local license\r\n",
+    "utf8",
+  );
+  const runtimeRecorded: RecordedCommand[] = [];
+  const runtimeSummary = await verifyPackedRelease({
+    args: [],
+    cwd: workspaceDir,
+    repositoryRoot: workspaceDir,
+    tempRoot,
+    env: {
+      CLI_CONTRACT_VERIFY_TARBALL: tarball,
+      CLI_CONTRACT_VERIFY_SHA256: sri,
+      CLI_CONTRACT_VERIFY_SCOPE: "runtime",
+    },
+    runtimeMetadata: testRuntimeMetadata,
+    stdout: createTextRecorder().stream,
+    stderr: createTextRecorder().stream,
+    runCommand: (command, args, cwd) => {
+      runtimeRecorded.push({ command, args, cwd });
+      return "";
+    },
+  });
+  assert.equal(runtimeSummary.scope, "runtime");
+  assert.equal(runtimeSummary.package.consumerTypesVerified, false);
+  assert.deepEqual(runtimeSummary.package.runtimes, ["24.0.0", "26.14.0"]);
+  assert.equal(runtimeRecorded.length, 2);
+  assert.equal(
+    runtimeRecorded.some((entry) => entry.args.includes("consumer:types")),
+    false,
+  );
+  assert.equal(
+    runtimeRecorded.some((entry) => entry.args.includes("pack")),
+    false,
+  );
+  assert.deepEqual(runtimeRecorded[0], {
+    command: "pnpm",
+    args: [
+      "--filter",
+      "@cli-contract/example",
+      "release:verify",
+      "--",
+      "--tarball",
+      tarball,
+      "--node-version",
+      "24.0.0",
+    ],
+    cwd: workspaceDir,
+  });
+  assert.deepEqual(runtimeRecorded[1], {
+    command: "pnpm",
+    args: [
+      "--filter",
+      "@cli-contract/example",
+      "release:verify",
+      "--",
+      "--tarball",
+      tarball,
+      "--node-version",
+      "26.14.0",
+    ],
+    cwd: workspaceDir,
+  });
+
+  // Case 3: runtime scope with --pack-dir env var validates publish-plan, identity, version, and integrity
+  const packDir = resolve(scratchRoot, "pack-dir-runtime");
+  const tarballFilename = basename(tarball);
+  const packedFile = await createPackDir(
+    packDir,
+    {
+      version: 1,
+      plan: [
+        [
+          {
+            kind: "publish",
+            name: corePackage,
+            version: defaultVersion,
+            tarball: {
+              path: `packages/${tarballFilename}`,
+              integrity: sri,
+            },
+          },
+        ],
+      ],
+    },
+    tarball,
+    tarballFilename,
+  );
+  const packDirRecorded: RecordedCommand[] = [];
+  const packDirSummary = await verifyPackedRelease({
+    args: [],
+    cwd: workspaceDir,
+    repositoryRoot: workspaceDir,
+    tempRoot,
+    env: {
+      CLI_CONTRACT_VERIFY_PACK_DIR: packDir,
+      CLI_CONTRACT_VERIFY_SCOPE: "runtime",
+    },
+    runtimeMetadata: testRuntimeMetadata,
+    stdout: createTextRecorder().stream,
+    stderr: createTextRecorder().stream,
+    runCommand: (command, args, cwd) => {
+      packDirRecorded.push({ command, args, cwd });
+      return "";
+    },
+  });
+  assert.equal(packDirSummary.scope, "runtime");
+  assert.equal(packDirSummary.package.tarball, packedFile);
+  assert.equal(packDirRecorded.length, 2);
+
+  // Case 4: explicit --scope all runs both TS matrix and dual-Node consumer
+  await writeFile(
+    resolve(workspaceDir, "LICENSE"),
+    await readFile(resolve(repositoryRoot, "LICENSE"), "utf8"),
+    "utf8",
+  );
+  const allRecorded: RecordedCommand[] = [];
+  const allSummary = await verifyPackedRelease({
+    args: ["--tarball", tarball, "--sha256", sri, "--scope", "all"],
+    cwd: workspaceDir,
+    repositoryRoot: workspaceDir,
+    tempRoot,
+    env: {},
+    runtimeMetadata: testRuntimeMetadata,
+    stdout: createTextRecorder().stream,
+    stderr: createTextRecorder().stream,
+    runCommand: (command, args, cwd) => {
+      allRecorded.push({ command, args, cwd });
+      return "";
+    },
+  });
+  assert.equal(allSummary.scope, "all");
+  assert.equal(allSummary.package.consumerTypesVerified, true);
+  assert.deepEqual(allSummary.package.runtimes, ["24.0.0", "26.14.0"]);
+  assert.equal(allRecorded.length, 3);
+  assert.deepEqual(await readdir(tempRoot), []);
+});
+
+void test("rejects invalid scopes, CLI/env conflicts, missing runtime artifacts, and bad env inputs without pnpm pack fallback", async (t) => {
+  const scratchRoot = await mkdtemp(
+    resolve(tmpdir(), "verify-packed-release-scope-err-"),
+  );
+  t.after(async () => {
+    await rm(scratchRoot, { recursive: true, force: true });
+  });
+
+  const workspaceDir = await createFixtureWorkspace(scratchRoot);
+  const externalDir = resolve(scratchRoot, "external");
+  const tarball = await packFixtureTarball(workspaceDir, externalDir);
+  const { sri } = await computeSha256(tarball);
+
+  // Also test a tarball containing a forbidden src/ file in runtime scope
+  const leakyWorkspaceDir = await createFixtureWorkspace(
+    resolve(scratchRoot, "leaky"),
+  );
+  await mkdir(resolve(leakyWorkspaceDir, "packages/lib/src"), {
+    recursive: true,
+  });
+  await writeFile(
+    resolve(leakyWorkspaceDir, "packages/lib/src/leak.ts"),
+    "export const leak = true;\n",
+    "utf8",
+  );
+  await writeFile(
+    resolve(leakyWorkspaceDir, "packages/lib/package.json"),
+    `${JSON.stringify({
+      ...createValidPackageManifest(),
+      files: ["dist", "src"],
+    })}\n`,
+    "utf8",
+  );
+  const leakyTarball = await packFixtureTarball(
+    leakyWorkspaceDir,
+    resolve(scratchRoot, "leaky-external"),
+  );
+  const leakySha = (await computeSha256(leakyTarball)).sri;
+
+  const tempRoot = resolve(scratchRoot, "temp-root");
+  await mkdir(tempRoot, { recursive: true });
+
+  const badCases: readonly {
+    readonly args: readonly string[];
+    readonly env: NodeJS.ProcessEnv;
+    readonly pattern: RegExp;
+  }[] = [
+    {
+      args: ["--scope", "bogus"],
+      env: {},
+      pattern: /scope|all, package, or runtime/i,
+    },
+    {
+      args: ["--scope", "package", "--scope", "runtime"],
+      env: {},
+      pattern: /Usage|duplicate/i,
+    },
+    {
+      args: ["--scope", "runtime"],
+      env: {},
+      pattern: /runtime.*explicit candidate/i,
+    },
+    {
+      args: ["--scope", "runtime", "--tarball", tarball],
+      env: {},
+      pattern: /runtime.*--sha256|CLI_CONTRACT_VERIFY_SHA256/i,
+    },
+    {
+      args: [],
+      env: { CLI_CONTRACT_VERIFY_SCOPE: "runtime" },
+      pattern: /runtime.*explicit candidate/i,
+    },
+    {
+      args: [],
+      env: { CLI_CONTRACT_VERIFY_SCOPE: "invalid" },
+      pattern: /scope|all, package, or runtime/i,
+    },
+    {
+      args: [],
+      env: { CLI_CONTRACT_VERIFY_SCOPE: "" },
+      pattern: /CLI_CONTRACT_VERIFY_SCOPE.*empty/i,
+    },
+    {
+      args: [],
+      env: { CLI_CONTRACT_VERIFY_TARBALL: "" },
+      pattern: /CLI_CONTRACT_VERIFY_TARBALL.*empty/i,
+    },
+    {
+      args: [],
+      env: { CLI_CONTRACT_VERIFY_PACK_DIR: "   " },
+      pattern: /CLI_CONTRACT_VERIFY_PACK_DIR.*empty/i,
+    },
+    {
+      args: [],
+      env: { CLI_CONTRACT_VERIFY_SHA256: "" },
+      pattern: /CLI_CONTRACT_VERIFY_SHA256.*empty/i,
+    },
+    {
+      args: ["--tarball", tarball],
+      env: { CLI_CONTRACT_VERIFY_TARBALL: tarball },
+      pattern: /conflict|both/i,
+    },
+    {
+      args: ["--tarball", tarball, "--sha256", sri],
+      env: { CLI_CONTRACT_VERIFY_SHA256: sri },
+      pattern: /conflict|both/i,
+    },
+    {
+      args: ["--pack-dir", externalDir],
+      env: { CLI_CONTRACT_VERIFY_PACK_DIR: externalDir },
+      pattern: /conflict|both/i,
+    },
+    {
+      args: ["--scope", "package"],
+      env: { CLI_CONTRACT_VERIFY_SCOPE: "package" },
+      pattern: /conflict|both/i,
+    },
+    {
+      args: [],
+      env: {
+        CLI_CONTRACT_VERIFY_TARBALL: tarball,
+        CLI_CONTRACT_VERIFY_PACK_DIR: externalDir,
+      },
+      pattern: /Usage|combine|conflict|mutually exclusive/i,
+    },
+    {
+      args: [],
+      env: {
+        CLI_CONTRACT_VERIFY_TARBALL: leakyTarball,
+        CLI_CONTRACT_VERIFY_SHA256: leakySha,
+        CLI_CONTRACT_VERIFY_SCOPE: "runtime",
+      },
+      pattern: /non-public directory|outside dist/i,
+    },
+  ];
+
+  for (const testCase of badCases) {
+    const recorded: RecordedCommand[] = [];
+    await assert.rejects(
+      () =>
+        verifyPackedRelease({
+          args: testCase.args,
+          cwd: workspaceDir,
+          repositoryRoot: workspaceDir,
+          tempRoot,
+          env: testCase.env,
+          runtimeMetadata: testRuntimeMetadata,
+          stderr: createTextRecorder().stream,
+          runCommand: (command, args, cwd) => {
+            recorded.push({ command, args, cwd });
+            return "";
+          },
+        }),
+      testCase.pattern,
+    );
+    assert.equal(recorded.length, 0);
+    assert.deepEqual(await readdir(tempRoot), []);
+  }
+
+  // Real subprocess checks via env vars: empty tarball and mismatched sha256 fail with exit code 1 and never pack
+  for (const envOverrides of [
+    {
+      CLI_CONTRACT_VERIFY_TARBALL: "",
+      CLI_CONTRACT_VERIFY_SCOPE: "runtime",
+    },
+    {
+      CLI_CONTRACT_VERIFY_TARBALL: tarball,
+      CLI_CONTRACT_VERIFY_SHA256: `sha256-${"A".repeat(43)}=`,
+      CLI_CONTRACT_VERIFY_SCOPE: "runtime",
+    },
+  ]) {
+    const cliResult = spawnSync(
+      process.execPath,
+      ["--conditions=source", "scripts/verify-packed-release.ts"],
+      {
+        cwd: repositoryRoot,
+        encoding: "utf8",
+        env: { ...process.env, ...envOverrides },
+      },
+    );
+    assert.equal(cliResult.status, 1);
+    assert.doesNotMatch(cliResult.stdout, /pnpm pack/i);
+  }
+});
