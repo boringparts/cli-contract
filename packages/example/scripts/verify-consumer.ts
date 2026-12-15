@@ -14,6 +14,8 @@ import path, { basename, dirname, join, resolve } from "node:path";
 
 import coreMetadata from "@boringparts/cli-contract/package.json" with { type: "json" };
 
+import { verifyInstalledExampleCommand } from "./installed-command.ts";
+
 export type CommandTuple = readonly [string, ...string[]];
 
 export interface ResolveCommandOptions {
@@ -150,7 +152,9 @@ async function verifyExampleOnRuntime(
     resolve(tmpdir(), `cli-contract-example-consumer-${runtimeVersion}-`),
   );
   const isolatedEnv = buildIsolatedEnv();
-  let actualRuntime: string | undefined;
+  let actualRuntime:
+    | { readonly node: string; readonly execPath: string }
+    | undefined;
   try {
     await writeFile(
       resolve(project, "package.json"),
@@ -200,6 +204,12 @@ async function verifyExampleOnRuntime(
         }),
       );
     }
+    await verifyInstalledExampleCommand({
+      project,
+      runtimeVersion,
+      targetNodeExecPath: actualRuntime.execPath,
+      baseEnv: isolatedEnv,
+    });
     if (argv) {
       const prepared = prepareCommandSpawn(
         resolvePnpmCommand(),
@@ -221,7 +231,7 @@ async function verifyExampleOnRuntime(
     }
   } catch (error) {
     process.stderr.write(
-      `Example consumer context: platform=${process.platform} (${osRelease()}), targetNode=${runtimeVersion}, actualNode=${actualRuntime ?? "unresolved"}, source=${packedTarball ?? "published"}, project=${project}\n`,
+      `Example consumer context: platform=${process.platform} (${osRelease()}), targetNode=${runtimeVersion}, actualNode=${actualRuntime?.node ?? "unresolved"}, source=${packedTarball ?? "published"}, project=${project}\n`,
     );
     throw error;
   } finally {
@@ -233,7 +243,7 @@ function verifyTargetRuntimeVersion(
   project: string,
   expectedRuntime: string,
   isolatedEnv: NodeJS.ProcessEnv,
-): string {
+): { readonly node: string; readonly execPath: string } {
   const raw = runPnpmCommand(
     [
       "exec",
@@ -245,7 +255,12 @@ function verifyTargetRuntimeVersion(
     { env: isolatedEnv },
   ).trim();
   const parsed: unknown = JSON.parse(raw);
-  if (!isRecord(parsed) || typeof parsed.node !== "string") {
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.node !== "string" ||
+    typeof parsed.execPath !== "string" ||
+    parsed.execPath.length === 0
+  ) {
     throw new Error(`Invalid isolated runtime probe output: ${raw}`);
   }
   if (parsed.node !== expectedRuntime) {
@@ -253,7 +268,7 @@ function verifyTargetRuntimeVersion(
       `Expected isolated Node.js ${expectedRuntime}, got ${parsed.node}`,
     );
   }
-  return parsed.node;
+  return { node: parsed.node, execPath: parsed.execPath };
 }
 
 async function verifyIsolatedPublicEntries(

@@ -1,6 +1,9 @@
 {
   "name": "@cli-contract/example",
   "private": true,
+  "bin": {
+    "user": "./dist/main.js"
+  },
   "type": "module",
   "exports": {
     ".": {
