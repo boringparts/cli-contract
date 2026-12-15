@@ -3674,10 +3674,9 @@ export interface ExecutableCommandManifest<
   readonly helpSupplement?: readonly string[];
 }
 
-/** Example facts after formal parsing and input validation; shell is a POSIX invocation line including the root command name. */
+/** Example facts after formal parsing and input validation; argv omits the root command name. */
 export interface CommandExampleManifest<Mode extends string = string> {
   readonly argv: readonly string[];
-  readonly shell: string;
   readonly outputMode?: Mode;
 }
 
@@ -3688,7 +3687,7 @@ export interface CliManifest<
   RootKind extends CliRootKind = CliRootKind,
   RootOutputs = OutputModesDefinition,
 > {
-  readonly schemaVersion: "6";
+  readonly schemaVersion: "7";
   readonly root: Root;
   readonly commands: RootKind extends "rootGroup"
     ? Readonly<Record<string, CommandGroupManifest | ExecutableCommandManifest>>
@@ -3784,7 +3783,7 @@ type HierarchyExecutableKeys<Commands> = {
 }[keyof Commands];
 
 export interface HierarchyCliManifest<Root extends string, Commands> {
-  readonly schemaVersion: "6";
+  readonly schemaVersion: "7";
   readonly root: Root;
   readonly commands: Readonly<{
     [Command in keyof Commands]: HierarchyManifestNode<Commands[Command]>;
@@ -5377,7 +5376,7 @@ function compileCli(raw: RuntimeCliAuthoring): CliContract {
     controls,
   });
   const manifest = deepFreeze({
-    schemaVersion: "6" as const,
+    schemaVersion: "7" as const,
     root: definition.root,
     commands: manifestCommands,
     controls,
@@ -5542,15 +5541,8 @@ function compileCommandExamples(
         ? []
         : ["--", ...encodedFields.positionals]),
     ]);
-    const shellTokens = [
-      ...pathTokens,
-      ...outputSelector,
-      ...encodedFields.options,
-    ];
-    if (encodedFields.positionals.length > 0) {
-      shellTokens.push("--", ...encodedFields.positionals);
-    }
-    if (shellTokens.some((token) => !isPosixArgvToken(token))) {
+    const commandTokens = [...pathTokens, ...argv];
+    if (commandTokens.some((token) => !isValidCommandExampleToken(token))) {
       issues.push({
         code: "invalidCommandExample",
         command,
@@ -5561,7 +5553,6 @@ function compileCommandExamples(
     }
     const manifest: CommandExampleManifest = deepFreeze({
       argv,
-      shell: shellTokens.map(quotePosixShellToken).join(" "),
       ...(fixedOutputMode === undefined ? {} : { outputMode: fixedOutputMode }),
     });
     encoded.push({
@@ -5602,7 +5593,7 @@ function encodeCommandExampleFields(
       continue;
     }
     if (field.kind === "valueOption") {
-      if (typeof value !== "string" || !isPosixArgvToken(value)) {
+      if (typeof value !== "string" || !isValidCommandExampleToken(value)) {
         reportUnencodableCommandExampleField(issues, command, index, field.key);
         return undefined;
       }
@@ -5615,7 +5606,7 @@ function encodeCommandExampleFields(
         return undefined;
       }
       for (const item of value) {
-        if (!isPosixArgvToken(item)) {
+        if (!isValidCommandExampleToken(item)) {
           reportUnencodableCommandExampleField(
             issues,
             command,
@@ -5629,7 +5620,7 @@ function encodeCommandExampleFields(
       continue;
     }
     if (field.kind === "positional") {
-      if (typeof value !== "string" || !isPosixArgvToken(value)) {
+      if (typeof value !== "string" || !isValidCommandExampleToken(value)) {
         reportUnencodableCommandExampleField(issues, command, index, field.key);
         return undefined;
       }
@@ -5641,7 +5632,7 @@ function encodeCommandExampleFields(
       return undefined;
     }
     for (const item of value) {
-      if (!isPosixArgvToken(item)) {
+      if (!isValidCommandExampleToken(item)) {
         reportUnencodableCommandExampleField(issues, command, index, field.key);
         return undefined;
       }
@@ -5684,7 +5675,7 @@ function isNonEmptyStringArray(value: unknown): value is readonly string[] {
   return true;
 }
 
-function isPosixArgvToken(value: string): boolean {
+function isValidCommandExampleToken(value: string): boolean {
   if (value.includes("\0")) return false;
   for (let index = 0; index < value.length; index += 1) {
     const codeUnit = value.charCodeAt(index);
@@ -5697,10 +5688,6 @@ function isPosixArgvToken(value: string): boolean {
     }
   }
   return true;
-}
-
-function quotePosixShellToken(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function validateCommandExamples(

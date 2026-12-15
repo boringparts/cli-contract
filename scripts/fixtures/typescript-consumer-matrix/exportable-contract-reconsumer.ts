@@ -255,6 +255,13 @@ const tailExampleMode: TailExampleMode = "text";
 // @ts-expect-error The exported tail example keeps its literal output mode.
 const invalidTailExampleMode: TailExampleMode = "structured";
 
+const cliSchemaVersion: "7" = cli.manifest.schemaVersion;
+const rootSchemaVersion: "7" = rootCommandContract.manifest.schemaVersion;
+// @ts-expect-error Re-consumed manifest schemaVersion is now "7", not "6".
+const legacyCliSchemaVersion: "6" = cli.manifest.schemaVersion;
+// @ts-expect-error Re-consumed root manifest schemaVersion is now "7", not "6".
+const legacyRootSchemaVersion: "6" = rootCommandContract.manifest.schemaVersion;
+
 type TailManifestExample = NonNullable<
   typeof cli.manifest.commands.tail.examples
 >[number];
@@ -268,8 +275,14 @@ const tailManifestStructuredExampleMode: TailManifestExampleMode = "structured";
 const invalidTailManifestExampleMode: TailManifestExampleMode = "missing";
 const tailManifestExampleWithoutMode: TailManifestExample = {
   argv: ["tail", "--topic=source"],
+};
+const legacyTailManifestExample: TailManifestExample = {
+  argv: ["tail", "--topic=source"],
+  // @ts-expect-error Formal manifest examples no longer accept the removed shell field.
   shell: "'tool' 'tail' '--topic=source'",
 };
+// @ts-expect-error Formal manifest examples no longer expose the removed shell field.
+const legacyTailShell: unknown = tailManifestExampleWithoutMode.shell;
 
 type InspectManifestExample = NonNullable<
   typeof cli.manifest.commands.inspect.examples
@@ -296,15 +309,22 @@ const probeManifestStructuredExampleMode: ProbeManifestExampleMode =
 const invalidProbeManifestExampleMode: ProbeManifestExampleMode = "missing";
 const probeManifestExampleWithoutMode: ProbeManifestExample = {
   argv: ["probe", "--query=alpha"],
-  shell: "'probe' '--query=alpha'",
 };
+// @ts-expect-error Formal root manifest examples no longer expose the removed shell field.
+const legacyProbeShell: unknown = probeManifestExampleWithoutMode.shell;
 
 // The public example type stays wide for consumers that are not bound to one table.
 const wideManifestExample: CommandExampleManifest = {
   argv: ["tail"],
-  shell: "'tool' 'tail'",
   outputMode: "outside-any-table",
 };
+const legacyWideManifestExample: CommandExampleManifest = {
+  argv: ["tail"],
+  // @ts-expect-error CommandExampleManifest v7 removed the shell property.
+  shell: "'tool' 'tail'",
+};
+// @ts-expect-error Callers can no longer read the removed shell field from CommandExampleManifest.
+const legacyWideShell: unknown = wideManifestExample.shell;
 const widenedTailExample: CommandExampleManifest =
   tailManifestExampleWithoutMode;
 const widenedProbeExample: CommandExampleManifest =
@@ -348,6 +368,25 @@ void tailSuccess;
 void tailFailure;
 void forgedContract;
 void tailDefinitionMode;
+void cliSchemaVersion;
+void rootSchemaVersion;
+void legacyCliSchemaVersion;
+void legacyRootSchemaVersion;
+void legacyTailManifestExample;
+void legacyTailShell;
+void legacyProbeShell;
+void legacyWideManifestExample;
+void legacyWideShell;
+void tailManifestExampleMode;
+void tailManifestStructuredExampleMode;
+void invalidTailManifestExampleMode;
+void inspectManifestExampleMode;
+void invalidInspectManifestExampleMode;
+void probeManifestExampleMode;
+void probeManifestStructuredExampleMode;
+void invalidProbeManifestExampleMode;
+void widenedTailExample;
+void widenedProbeExample;
 void invalidTailDefinitionMode;
 void inspectDefinitionMode;
 void invalidInspectDefinitionMode;

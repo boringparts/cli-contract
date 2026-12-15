@@ -290,10 +290,11 @@ function createGroupWithExample() {
   ]);
 }
 
-void test("definition time validates typed examples and generates help and round-trippable shell from the same argv", async () => {
+void test("definition time validates typed examples and projects help and round-trippable POSIX lines from the same argv", async () => {
   const cli = createCli();
   assert.equal(handlerCalls, 0);
   assert.deepEqual(validatedRawCounts.slice(0, 2), ["4", "5"]);
+  assert.equal(cli.manifest.schemaVersion, "7");
 
   const examples = cli.manifest.commands.inspect.examples;
   assert.deepEqual(examples, [
@@ -316,8 +317,6 @@ void test("definition time validates typed examples and generates help and round
         "--help",
         "-tail",
       ],
-      shell:
-        "'tool' 'task' 'inspect' '--count=4' '--no-enabled' '--tag=space value' '--tag=single'\\''quote' '--tag=$(printf injected)' '--tag=`printf other`' '--tag=-leading' '--tag=line\nbreak' '--tag=' '--tag=x=y' '--' '-leading\nO'\\''Ada' '--help' '-tail'",
     },
     {
       argv: [
@@ -331,11 +330,11 @@ void test("definition time validates typed examples and generates help and round
         "target",
         "path",
       ],
-      shell:
-        "'tool' 'task' 'inspect' '--output=text' '--count=5' '--enabled' '--tag=fixed mode' '--' 'target' 'path'",
       outputMode: "text",
     },
   ]);
+  assert.equal(Object.hasOwn(examples?.[0] ?? {}, "shell"), false);
+  assert.equal(Object.hasOwn(examples?.[1] ?? {}, "shell"), false);
   assert.equal(examples?.[0]?.outputMode, undefined);
   assert.equal(Object.isFrozen(examples), true);
   assert.equal(Object.isFrozen(examples?.[0]?.argv), true);
@@ -397,13 +396,18 @@ void test("definition time validates typed examples and generates help and round
 
   const firstExample = examples?.[0];
   if (firstExample === undefined) throw new Error("missing command example");
-  const displayedStart = help.indexOf(`  ${firstExample.shell}\n`);
+  const expectedFirstHelpLine =
+    "'tool' 'task' 'inspect' '--count=4' '--no-enabled' '--tag=space value' '--tag=single'\\''quote' '--tag=$(printf injected)' '--tag=`printf other`' '--tag=-leading' '--tag=line\nbreak' '--tag=' '--tag=x=y' '--' '-leading\nO'\\''Ada' '--help' '-tail'";
+  const expectedSecondHelpLine =
+    "'tool' 'task' 'inspect' '--output=text' '--count=5' '--enabled' '--tag=fixed mode' '--' 'target' 'path'";
+  const displayedStart = help.indexOf(`  ${expectedFirstHelpLine}\n`);
   assert.ok(displayedStart >= 0);
   const displayedShell = help.slice(
     displayedStart + 2,
-    displayedStart + 2 + firstExample.shell.length,
+    displayedStart + 2 + expectedFirstHelpLine.length,
   );
-  assert.equal(displayedShell, firstExample.shell);
+  assert.equal(displayedShell, expectedFirstHelpLine);
+  assert.ok(help.includes(`  ${expectedSecondHelpLine}\n`));
   const shellRoundTrip = spawnSync(
     "/bin/sh",
     ["-c", `set -- ${displayedShell}; printf '%s\\0' "$@"`],
@@ -428,9 +432,179 @@ void test("definition time validates typed examples and generates help and round
   );
   assert.deepEqual(singleModeExample.manifest.commands.check?.examples?.[0], {
     argv: ["--output=structured", "--name=Ada"],
-    shell: "'check' '--output=structured' '--name=Ada'",
     outputMode: "structured",
   });
+
+  let rootAndLeafHandlerCalls = 0;
+  const defineNamed = defineCli();
+  const rootNamedInput = z.object({
+    verbose: z.boolean(),
+    target: z.string(),
+  });
+  const namedRootCli = defineNamed({
+    root: "inspectRoot",
+    help: helpCapability({
+      headings: { examples: "Examples" },
+      wording: englishHelpWording,
+    }),
+    usageFailureExitCode: 64,
+    commands: {
+      inspectRoot: {
+        kind: "rootCommand",
+        name: "inspect-cli",
+        description: "Root executable command",
+        fields: {
+          verbose: {
+            kind: "flag",
+            longOption: "--verbose",
+            negatedLongOption: "--no-verbose",
+            description: "Verbose output",
+          },
+          target: { kind: "positional", description: "Target" },
+        },
+        input: rootNamedInput,
+        outputs: (mode) => {
+          const op = mode.atomic({
+            success: { kind: "completion" },
+            failures: {},
+            handler: ({ outcome }) => {
+              rootAndLeafHandlerCalls += 1;
+              return outcome.completion();
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: op.structured({ description: "Structured" }),
+              text: op.text({
+                description: "Text",
+                success: () => text.silent,
+                failures: {},
+              }),
+            },
+          };
+        },
+        examples: [
+          { input: { verbose: true, target: "👩‍💻" } },
+          { input: { verbose: false, target: "docs" }, outputMode: "text" },
+        ],
+      },
+    },
+  });
+  assert.equal(namedRootCli.manifest.schemaVersion, "7");
+  assert.deepEqual(namedRootCli.manifest.commands.inspectRoot.examples, [
+    { argv: ["--verbose", "--", "👩‍💻"] },
+    {
+      argv: ["--output=text", "--no-verbose", "--", "docs"],
+      outputMode: "text",
+    },
+  ]);
+  assert.deepEqual(
+    parseCliInvocation(
+      namedRootCli,
+      namedRootCli.manifest.commands.inspectRoot.examples?.[0]?.argv ?? [],
+    ),
+    {
+      kind: "parsed",
+      command: "inspectRoot",
+      input: { verbose: true, target: "👩‍💻" },
+      outputMode: "structured",
+    },
+  );
+  assert.deepEqual(
+    parseCliInvocation(
+      namedRootCli,
+      namedRootCli.manifest.commands.inspectRoot.examples?.[1]?.argv ?? [],
+    ),
+    {
+      kind: "parsed",
+      command: "inspectRoot",
+      input: { verbose: false, target: "docs" },
+      outputMode: "text",
+    },
+  );
+  const rootHelpWrites: string[] = [];
+  await executeCli(namedRootCli, {
+    invocation: parseCliInvocation(namedRootCli, ["--help"]),
+    dependencies: undefined,
+    write: ({ chunk }) => {
+      rootHelpWrites.push(chunk);
+    },
+  });
+  const rootHelp = rootHelpWrites[0] ?? "";
+  const expectedRootFirstLine = "'inspect-cli' '--verbose' '--' '👩‍💻'";
+  assert.ok(rootHelp.includes(`  ${expectedRootFirstLine}\n`));
+  assert.ok(
+    rootHelp.includes(
+      "  'inspect-cli' '--output=text' '--no-verbose' '--' 'docs'\n",
+    ),
+  );
+  const rootShellRoundTrip = spawnSync(
+    "/bin/sh",
+    ["-c", `set -- ${expectedRootFirstLine}; printf '%s\\0' "$@"`],
+    { encoding: "utf8" },
+  );
+  assert.equal(rootShellRoundTrip.status, 0, rootShellRoundTrip.stderr);
+  assert.deepEqual(rootShellRoundTrip.stdout?.split("\0").slice(0, -1), [
+    "inspect-cli",
+    ...(namedRootCli.manifest.commands.inspectRoot.examples?.[0]?.argv ?? []),
+  ]);
+
+  const defineAliasedLeaf = defineCli();
+  const aliasedLeafCli = defineAliasedLeaf({
+    root: "workspaceRoot",
+    help: helpCapability({
+      headings: { examples: "Examples" },
+      wording: englishHelpWording,
+    }),
+    usageFailureExitCode: 64,
+    commands: {
+      workspaceRoot: {
+        kind: "rootGroup",
+        name: "cli-tool",
+        description: "Workspace",
+      },
+      ...defineAliasedLeaf.command("inspectItem")({
+        kind: "command",
+        parent: "workspaceRoot",
+        name: "inspect",
+        description: "Inspect item",
+        fields: { target: { kind: "positional", description: "Target" } },
+        input: z.object({ target: z.string() }),
+        outputs: (mode) => ({
+          modes: {
+            structured: mode
+              .atomic({
+                success: { kind: "completion" },
+                failures: {},
+                handler: ({ outcome }) => {
+                  rootAndLeafHandlerCalls += 1;
+                  return outcome.completion();
+                },
+              })
+              .structured({ description: "Structured" }),
+          },
+        }),
+        examples: [{ input: { target: "item" } }],
+      }),
+    },
+  });
+  assert.deepEqual(aliasedLeafCli.manifest.commands.inspectItem.examples, [
+    { argv: ["inspect", "--", "item"] },
+  ]);
+  assert.deepEqual(
+    parseCliInvocation(
+      aliasedLeafCli,
+      aliasedLeafCli.manifest.commands.inspectItem.examples?.[0]?.argv ?? [],
+    ),
+    {
+      kind: "parsed",
+      command: "inspectItem",
+      input: { target: "item" },
+      outputMode: "structured",
+    },
+  );
+  assert.equal(rootAndLeafHandlerCalls, 0);
 
   const changedDefault = createCli("text");
   const changedExamples = changedDefault.manifest.commands.inspect.examples;
@@ -546,7 +720,7 @@ void test("public defineCli rejects examples that cannot round-trip, fail constr
     assert.deepEqual(positionalGap.mismatchedFields, ["first", "second"]);
   }
 
-  for (const name of ["\0", "\ud800"]) {
+  for (const name of ["\0", "\ud800", "\udc00"]) {
     const unencodable = getExampleIssue(() =>
       createDynamicCli(z.object({ name: z.string() }), stringField, {
         input: { name },
@@ -554,6 +728,106 @@ void test("public defineCli rejects examples that cannot round-trip, fail constr
     );
     assert.equal(unencodable.reason, "unencodableFieldValue");
   }
+
+  const nulRootName = getExampleIssue(() => {
+    const defineBadRoot = defineCli();
+    const input = z.object({ name: z.string() });
+    return Reflect.apply(defineBadRoot, undefined, [
+      {
+        root: "check",
+        help: helpCapability({ wording: englishHelpWording }),
+        usageFailureExitCode: 64,
+        commands: {
+          check: {
+            kind: "rootCommand",
+            name: "bad\0cli",
+            description: "Check",
+            fields: stringField,
+            input,
+            outputs: (
+              mode: OutputExecutionFactory<"check", undefined, typeof input>,
+            ) => ({
+              modes: {
+                structured: mode
+                  .atomic({
+                    success: { kind: "completion" },
+                    failures: {},
+                    handler: ({ outcome }) => outcome.completion(),
+                  })
+                  .structured({ description: "Structured" }),
+              },
+            }),
+            examples: [{ input: { name: "Ada" } }],
+          },
+        },
+      },
+    ]);
+  });
+  assert.equal(nulRootName.reason, "unencodableFieldValue");
+
+  const missingRequired = getExampleIssue(() =>
+    createDynamicCli(z.object({ name: z.string() }), stringField, {
+      input: {},
+    }),
+  );
+  assert.equal(missingRequired.reason, "parseDidNotComplete");
+  if (missingRequired.reason === "parseDidNotComplete") {
+    assert.equal(
+      missingRequired.usageIssues?.[0]?.code,
+      "missingRequiredField",
+    );
+  }
+
+  const missingInputShape = getExampleIssue(() =>
+    createDynamicCli(z.object({ name: z.string() }), stringField, {
+      outputMode: "structured",
+    }),
+  );
+  assert.equal(missingInputShape.reason, "invalidShape");
+
+  const defineMismatch = defineCli();
+  const mismatchLeaf = defineMismatch.command("other")({
+    kind: "command",
+    parent: "tool",
+    name: "other",
+    description: "Other",
+    fields: stringField,
+    input: z.object({ name: z.string() }),
+    outputs: (mode) => ({
+      modes: {
+        structured: mode
+          .atomic({
+            success: { kind: "completion" },
+            failures: {},
+            handler: ({ outcome }) => outcome.completion(),
+          })
+          .structured({ description: "Structured" }),
+      },
+    }),
+    examples: [{ input: { name: "Ada" } }],
+  });
+  assert.throws(
+    () =>
+      Reflect.apply(defineMismatch, undefined, [
+        {
+          root: "tool",
+          help: helpCapability({ wording: englishHelpWording }),
+          usageFailureExitCode: 64,
+          commands: {
+            tool: { kind: "rootGroup", name: "tool", description: "Tool" },
+            wrongKey: mismatchLeaf.other,
+          },
+        },
+      ]),
+    (error) =>
+      error instanceof ContractDefinitionError &&
+      error.issues.some(
+        (issue) =>
+          issue.code === "invalidOutputModes" &&
+          issue.command === "wrongKey" &&
+          issue.reason === "mismatchedCommand",
+      ),
+  );
 
   assert.throws(
     () => createGroupWithExample(),

@@ -327,7 +327,7 @@ void test("definition time requests Draft 2020-12 on both sides and exposes immu
     },
   });
   assert.equal(cli.manifest.root, "fixture");
-  assert.equal(cli.manifest.schemaVersion, "6");
+  assert.equal(cli.manifest.schemaVersion, "7");
   assert.deepEqual(cli.manifest.commands.fixture.input, {
     inputSchema: emptyJsonSchema,
     outputSchema: emptyJsonSchema,
