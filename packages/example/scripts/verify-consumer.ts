@@ -285,9 +285,9 @@ async function verifyIsolatedPublicEntries(
   expectedRuntime: string,
   isolatedEnv: NodeJS.ProcessEnv,
 ): Promise<void> {
-  const packageJsonPath = realpathSync(resolve(project, "package.json"));
-  const nodeModulesDir = realpathSync(resolve(project, "node_modules"));
-  const installedRoot = realpathSync(
+  const packageJsonPath = realpathSync.native(resolve(project, "package.json"));
+  const nodeModulesDir = realpathSync.native(resolve(project, "node_modules"));
+  const installedRoot = realpathSync.native(
     resolve(project, "node_modules/@boringparts/cli-contract"),
   );
 
@@ -310,7 +310,7 @@ const specifiers = [
 const resolved = Object.fromEntries(
   specifiers.map((specifier) => [
     specifier,
-    realpathSync(fileURLToPath(import.meta.resolve(specifier, anchorUrl))),
+    realpathSync.native(fileURLToPath(import.meta.resolve(specifier, anchorUrl))),
   ]),
 );
 for (const [specifier, target] of Object.entries(resolved)) {
@@ -326,7 +326,7 @@ for (const [specifier, target] of Object.entries(resolved)) {
 }
 const requireFromTesting = createRequire(pathToFileURL(resolved["@boringparts/cli-contract/testing"]));
 assert.equal(
-  realpathSync(requireFromTesting.resolve("@boringparts/cli-contract")),
+  realpathSync.native(requireFromTesting.resolve("@boringparts/cli-contract")),
   resolved["@boringparts/cli-contract"],
   "Testing subpath and consumer must resolve to the same core instance",
 );
@@ -585,7 +585,11 @@ function isExistingFile(filePath: string): boolean {
   }
 }
 
-function pathDirectories(
+/**
+ * Splits `PATH` (or Windows `Path`) entries using the target platform delimiter
+ * and strips outer quotes from Windows entries.
+ */
+export function pathDirectories(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): readonly string[] {
@@ -907,8 +911,9 @@ function runDirectCommand(
 }
 
 /**
- * Installs dependencies in an isolated temporary project, preferring `--offline`
- * first and falling back to `--prefer-offline` if offline resolution fails.
+ * Installs dependencies in an isolated temporary project using `--prefer-offline`
+ * directly, because `--offline` silently skips optional platform packages
+ * (such as TypeScript 7 native binaries) when packument metadata is absent.
  */
 export function installIsolatedDependencies(
   projectDirectory: string,
@@ -924,15 +929,9 @@ export function installIsolatedDependencies(
     runner ??
     ((args, cwd, env) => executePreparedCommand(pnpm, args, cwd, { env }));
 
-  const offlineArgs = ["install", "--ignore-scripts", "--offline"];
-  const offlineResult = execute(offlineArgs, projectDirectory, isolatedEnv);
-  if (offlineResult.error === undefined && offlineResult.status === 0) {
-    return;
-  }
-
-  const fallbackArgs = ["install", "--ignore-scripts", "--prefer-offline"];
-  const fallbackResult = execute(fallbackArgs, projectDirectory, isolatedEnv);
-  assertSucceededCommand(pnpm, fallbackArgs, fallbackResult);
+  const args = ["install", "--ignore-scripts", "--prefer-offline"];
+  const result = execute(args, projectDirectory, isolatedEnv);
+  assertSucceededCommand(pnpm, args, result);
 }
 
 async function installedDependencies(

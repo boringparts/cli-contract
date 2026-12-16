@@ -122,7 +122,11 @@ function isExistingFile(filePath: string): boolean {
   }
 }
 
-function pathDirectories(
+/**
+ * Splits `PATH` (or Windows `Path`) entries using the target platform delimiter
+ * and strips outer quotes from Windows entries.
+ */
+export function pathDirectories(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): readonly string[] {

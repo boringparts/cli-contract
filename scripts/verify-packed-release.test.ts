@@ -22,6 +22,7 @@ import {
   buildIsolatedEnv,
   installIsolatedDependencies,
   isPathWithinDirectory,
+  pathDirectories,
   prepareCommandSpawn,
   resolvePnpmCommand,
   resolveTscCommand,
@@ -1183,9 +1184,16 @@ void test("cross-platform command resolution handles pnpm, Windows .cmd, tsc, an
   writeFileSync(pnpmCmd, "@echo off\r\n", "utf8");
   const pnpmExe = resolve(binDir, "pnpm.exe");
   writeFileSync(pnpmExe, "", "utf8");
-  const posixPnpm = resolve(binDir, "pnpm");
-  writeFileSync(posixPnpm, "#!/bin/sh\nexit 0\n", "utf8");
-  chmodSync(posixPnpm, 0o755);
+
+  assert.deepEqual(
+    pathDirectories({ PATH: "/usr/local/bin:/custom bin/dir:" }, "linux"),
+    ["/usr/local/bin", "/custom bin/dir"],
+  );
+  assert.deepEqual(pathDirectories({ Path: "/ignored/on/posix" }, "linux"), []);
+  assert.deepEqual(
+    pathDirectories({ Path: '"C:\\Program Files\\bin";D:\\tools;' }, "win32"),
+    ["C:\\Program Files\\bin", "D:\\tools"],
+  );
 
   assert.deepEqual(
     resolvePnpmCommand({
@@ -1209,13 +1217,18 @@ void test("cross-platform command resolution handles pnpm, Windows .cmd, tsc, an
     }),
     [pnpmCmd],
   );
-  assert.deepEqual(
-    resolvePnpmCommand({
-      platform: "linux",
-      env: { PATH: binDir },
-    }),
-    [posixPnpm],
-  );
+  if (process.platform !== "win32") {
+    const posixPnpm = resolve(binDir, "pnpm");
+    writeFileSync(posixPnpm, "#!/bin/sh\nexit 0\n", "utf8");
+    chmodSync(posixPnpm, 0o755);
+    assert.deepEqual(
+      resolvePnpmCommand({
+        platform: "linux",
+        env: { PATH: binDir },
+      }),
+      [posixPnpm],
+    );
+  }
 
   const cmdSpawn = prepareCommandSpawn(
     [pnpmCmd],
@@ -1298,41 +1311,43 @@ void test("cross-platform command resolution handles pnpm, Windows .cmd, tsc, an
   assert.equal(isolated.HOME, "/home/dev");
 });
 
-void test("installIsolatedDependencies tries --offline first and falls back to --prefer-offline only on failure", () => {
+void test("installIsolatedDependencies runs --prefer-offline directly and propagates failures", () => {
   const calls: string[][] = [];
   installIsolatedDependencies("/tmp/fake-project", (args) => {
     calls.push([...args]);
     return { status: 0, stdout: "", stderr: "", error: undefined };
   });
-  assert.deepEqual(calls, [["install", "--ignore-scripts", "--offline"]]);
+  assert.deepEqual(calls, [
+    ["install", "--ignore-scripts", "--prefer-offline"],
+  ]);
 
-  const fallbackCalls: string[][] = [];
-  installIsolatedDependencies("/tmp/fake-project", (args) => {
-    fallbackCalls.push([...args]);
-    if (args.includes("--offline")) {
-      return {
-        status: 1,
-        stdout: "",
-        stderr: "Offline Node.js resolution is not supported",
-        error: undefined,
-      };
-    }
-    return { status: 0, stdout: "", stderr: "", error: undefined };
-  });
-  assert.deepEqual(fallbackCalls, [
-    ["install", "--ignore-scripts", "--offline"],
+  const failureCalls: string[][] = [];
+  assert.throws(
+    () =>
+      installIsolatedDependencies("/tmp/fake-project", (args) => {
+        failureCalls.push([...args]);
+        return {
+          status: 1,
+          stdout: "",
+          stderr: "ETIMEDOUT",
+          error: undefined,
+        };
+      }),
+    /ETIMEDOUT/,
+  );
+  assert.deepEqual(failureCalls, [
     ["install", "--ignore-scripts", "--prefer-offline"],
   ]);
 
   assert.throws(
     () =>
       installIsolatedDependencies("/tmp/fake-project", () => ({
-        status: 1,
+        status: null,
         stdout: "",
-        stderr: "ETIMEDOUT",
-        error: undefined,
+        stderr: "",
+        error: new Error("spawn ENOENT"),
       })),
-    /ETIMEDOUT/,
+    /spawn ENOENT/,
   );
 });
 

@@ -17,7 +17,7 @@
     "product:verify": "node --conditions=source scripts/verify-packed-release.ts",
     "test": "node --conditions=source --test scripts/*.test.ts",
     "typecheck": "tsc --build --noEmit --pretty false",
-    "verule": "verule check"
+    "verule": "node --conditions=source scripts/run-verule.ts"
   },
   "devDependencies": {
     "@boringparts/verule": "catalog:",

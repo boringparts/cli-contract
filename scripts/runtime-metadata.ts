@@ -228,7 +228,11 @@ function isExistingFile(filePath: string): boolean {
   }
 }
 
-function pathDirectories(
+/**
+ * Splits `PATH` (or Windows `Path`) entries using the target platform delimiter
+ * and strips outer quotes from Windows entries.
+ */
+export function pathDirectories(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): readonly string[] {
@@ -589,8 +593,9 @@ export function captureTscCommand(
 }
 
 /**
- * Installs dependencies in an isolated temporary project, preferring `--offline`
- * first and falling back to `--prefer-offline` if offline resolution fails.
+ * Installs dependencies in an isolated temporary project using `--prefer-offline`
+ * directly, because `--offline` silently skips optional platform packages
+ * (such as TypeScript 7 native binaries) when packument metadata is absent.
  */
 export function installIsolatedDependencies(
   projectDirectory: string,
@@ -606,13 +611,7 @@ export function installIsolatedDependencies(
     runner ??
     ((args, cwd, env) => executePreparedCommand(pnpm, args, cwd, { env }));
 
-  const offlineArgs = ["install", "--ignore-scripts", "--offline"];
-  const offlineResult = execute(offlineArgs, projectDirectory, isolatedEnv);
-  if (offlineResult.error === undefined && offlineResult.status === 0) {
-    return;
-  }
-
-  const fallbackArgs = ["install", "--ignore-scripts", "--prefer-offline"];
-  const fallbackResult = execute(fallbackArgs, projectDirectory, isolatedEnv);
-  assertSucceededCommand(pnpm, fallbackArgs, fallbackResult);
+  const args = ["install", "--ignore-scripts", "--prefer-offline"];
+  const result = execute(args, projectDirectory, isolatedEnv);
+  assertSucceededCommand(pnpm, args, result);
 }

@@ -16,6 +16,7 @@ import test from "node:test";
 
 import {
   inspectTaskGate,
+  pathDirectories,
   prepareTurboSpawn,
   readTaskDirectory,
   resolveTurboCommand,
@@ -767,14 +768,16 @@ void test("resolveTurboCommand resolves local turbo JS entry and platform PATH e
 
   const realLocalTurboBin = realpathSync.native(localTurboBin);
   for (const platform of ["linux", "darwin", "win32"] as const) {
-    assert.deepEqual(
-      resolveTurboCommand(spacedDir, {
-        platform,
-        env: {},
-        execPath: "/custom node/bin/node",
-      }),
-      ["/custom node/bin/node", realLocalTurboBin],
-    );
+    const resolved = resolveTurboCommand(spacedDir, {
+      platform,
+      env: {},
+      execPath: "/custom node/bin/node",
+    });
+    assert.equal(resolved.length, 2);
+    assert.equal(resolved[0], "/custom node/bin/node");
+    const resolvedScript = resolved[1];
+    assert.ok(resolvedScript !== undefined);
+    assert.equal(realpathSync.native(resolvedScript), realLocalTurboBin);
   }
 
   const winNoLocal = mkdtempSync(join(tmpdir(), "win no local "));
@@ -821,20 +824,32 @@ void test("resolveTurboCommand resolves local turbo JS entry and platform PATH e
     ["C:\\Program Files\\nodejs\\node.exe", pnpmScript, "exec", "turbo"],
   );
 
-  const posixBinDir = mkdtempSync(join(tmpdir(), "posix path spaces "));
-  t.after(() => {
-    rmSync(posixBinDir, { recursive: true, force: true });
-  });
-  const posixTurbo = join(posixBinDir, "turbo");
-  writeFileSync(posixTurbo, "#!/bin/sh\nexit 0\n");
-  chmodSync(posixTurbo, 0o755);
   assert.deepEqual(
-    resolveTurboCommand(winNoLocal, {
-      platform: "linux",
-      env: { PATH: posixBinDir },
-    }),
-    [posixTurbo],
+    pathDirectories({ PATH: "/usr/local/bin:/custom bin/dir:" }, "linux"),
+    ["/usr/local/bin", "/custom bin/dir"],
   );
+  assert.deepEqual(pathDirectories({ Path: "/ignored/on/posix" }, "linux"), []);
+  assert.deepEqual(
+    pathDirectories({ Path: '"C:\\Program Files\\bin";D:\\tools;' }, "win32"),
+    ["C:\\Program Files\\bin", "D:\\tools"],
+  );
+
+  if (process.platform !== "win32") {
+    const posixBinDir = mkdtempSync(join(tmpdir(), "posix path spaces "));
+    t.after(() => {
+      rmSync(posixBinDir, { recursive: true, force: true });
+    });
+    const posixTurbo = join(posixBinDir, "turbo");
+    writeFileSync(posixTurbo, "#!/bin/sh\nexit 0\n");
+    chmodSync(posixTurbo, 0o755);
+    assert.deepEqual(
+      resolveTurboCommand(winNoLocal, {
+        platform: "linux",
+        env: { PATH: posixBinDir },
+      }),
+      [posixTurbo],
+    );
+  }
 });
 
 void test("prepareTurboSpawn keeps shell false for node/exe and wraps Windows .cmd safely", () => {
