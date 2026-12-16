@@ -15,7 +15,7 @@ export default defineSummaries({
       id: "public-define-cli",
       match: {
         package: "@boringparts/cli-contract",
-        version: "0.7.2",
+        version: "0.8.0",
         exportPath: ".",
         memberPath: ["defineCli"],
       },

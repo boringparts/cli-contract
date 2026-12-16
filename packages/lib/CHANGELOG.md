@@ -1,5 +1,15 @@
 # @boringparts/cli-contract
 
+## 0.8.0
+
+### Minor Changes
+
+- Bump `CliManifest`, `HierarchyCliManifest`, and contract discovery documents from `schemaVersion: "6"` to `"7"`, and remove the POSIX-only `shell` field from `CommandExampleManifest` (keeping `argv` and optional `outputMode`). Structured result and usage failure envelopes remain on `schemaVersion: "3"`.
+
+  Project help command examples directly from the root command name and `argv` across `sh`, `Bash`, `Zsh`, and `PowerShell 7.6`. Collapse identical commands into one line, group shell-specific quoting when shells differ, and fall back to a single-line JSON argument array (`<root> · JSON` or `<shells> · <root> · JSON`) for affected targets when newlines, control characters, or shell-unsafe tokens cannot be copied literally.
+
+  Support Linux, macOS, and native Windows equally on Node.js `>=24.0.0`, including cross-platform workspace gates, artifact verification without a Changesets publish plan, installed `bin` command execution with real-shell argument round-trip checks, and three-platform CI verification of the same candidate tarball before publishing.
+
 ## 0.7.2
 
 ### Patch Changes
