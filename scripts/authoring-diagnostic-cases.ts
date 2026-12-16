@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -6,6 +5,12 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type * as TypeScript7 from "typescript-7/unstable/sync";
+
+import {
+  captureTscCommand,
+  runPnpmCommand,
+  runTscCommand,
+} from "./runtime-metadata.ts";
 
 const resolutions = ["nodenext", "bundler"] as const;
 
@@ -107,12 +112,12 @@ async function verifyHierarchyTextCoverageDiagnostic(
   const { cli } = diagnostic;
   const expectedCodes = expectedCliCodes(diagnostic);
   const tsconfig = diagnosticTsconfigName(resolution, fixture);
-  const result = spawnSync(
-    resolve(project, "node_modules/.bin/tsc"),
-    ["--project", tsconfig, "--pretty", "false"],
-    { cwd: project, encoding: "utf8" },
-  );
-  if (result.error !== undefined) throw result.error;
+  const result = captureTscCommand(project, [
+    "--project",
+    tsconfig,
+    "--pretty",
+    "false",
+  ]);
   const diagnostics = `${result.stderr}\n${result.stdout}`;
   const firstLevelMessages = firstLevelCompilerMessages(diagnostics, fixture);
   const firstLevel = firstLevelMessages.join("\n");
@@ -1092,8 +1097,7 @@ async function readAuthoringDiagnosticFixtures(): Promise<
             'import { readFileSync } from "node:fs"; import { fileURLToPath } from "node:url"; process.stdout.write(readFileSync(fileURLToPath(import.meta.resolve(process.argv[1])), "utf8"));';
           return [
             fixture,
-            runCommand(
-              "pnpm",
+            runPnpmCommand(
               [
                 "--silent",
                 "--filter",
@@ -1186,12 +1190,12 @@ function observeCliDiagnostic(
   fixture: string,
 ): CliDiagnosticObservation {
   const tsconfig = diagnosticTsconfigName(resolution, fixture);
-  const result = spawnSync(
-    resolve(project, "node_modules/.bin/tsc"),
-    ["--project", tsconfig, "--pretty", "false"],
-    { cwd: project, encoding: "utf8" },
-  );
-  if (result.error !== undefined) throw result.error;
+  const result = captureTscCommand(project, [
+    "--project",
+    tsconfig,
+    "--pretty",
+    "false",
+  ]);
   const diagnostics = `${result.stderr}\n${result.stdout}`;
   const firstLevelMessages = firstLevelCompilerMessages(diagnostics, fixture);
   return {
@@ -1638,8 +1642,11 @@ function verifyTypeScript7LanguageService(
       const source = fixtures[authoringCase.fixture];
       if (source === undefined)
         throw new Error(`Missing authoring fixture: ${authoringCase.fixture}`);
-      const markerPosition = source.indexOf(authoringCase.marker);
-      const tokenOffset = authoringCase.marker.indexOf(authoringCase.token);
+      const actualMarker = source.includes(authoringCase.marker)
+        ? authoringCase.marker
+        : authoringCase.marker.replaceAll("\n", "\r\n");
+      const markerPosition = source.indexOf(actualMarker);
+      const tokenOffset = actualMarker.indexOf(authoringCase.token);
       if (markerPosition < 0 || tokenOffset < 0) {
         throw new Error(
           `Authoring marker not found: ${authoringCase.fixture} ${authoringCase.marker}`,
@@ -2290,11 +2297,7 @@ async function compileFixture(
 ): Promise<void> {
   const tsconfig = diagnosticTsconfigName(resolution, fixture);
   await writeDiagnosticTsconfig(project, resolution, fixture);
-  runCommand(
-    resolve(project, "node_modules/.bin/tsc"),
-    ["--project", tsconfig, "--pretty", "false"],
-    project,
-  );
+  runTscCommand(project, ["--project", tsconfig, "--pretty", "false"]);
 }
 
 function realPathOrResolve(path: string): string {
@@ -2303,19 +2306,4 @@ function realPathOrResolve(path: string): string {
   } catch {
     return resolve(path);
   }
-}
-
-function runCommand(
-  command: string,
-  args: readonly string[],
-  cwd: string,
-): string {
-  const result = spawnSync(command, args, { cwd, encoding: "utf8" });
-  if (result.error !== undefined) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(
-      `${command} ${args.join(" ")} failed with status ${result.status ?? "unknown"}\n${result.stderr}\n${result.stdout}`,
-    );
-  }
-  return result.stdout;
 }

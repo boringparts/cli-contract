@@ -17,6 +17,52 @@ const emailMismatchSchema = z.object({
   domain: z.string().min(1),
 });
 
+// Escape line breaks, control characters, and lone surrogates so dynamic user IDs
+// remain single-line and readable while preserving ordinary ASCII, spaces, CJK, and emoji.
+function formatUserIdForText(id: string): string {
+  let formatted = "";
+  for (const unit of id) {
+    switch (unit) {
+      case "\\":
+        formatted += "\\\\";
+        break;
+      case "\n":
+        formatted += "\\n";
+        break;
+      case "\r":
+        formatted += "\\r";
+        break;
+      case "\t":
+        formatted += "\\t";
+        break;
+      case "\u2028":
+        formatted += "\\u2028";
+        break;
+      case "\u2029":
+        formatted += "\\u2029";
+        break;
+      default: {
+        const code = unit.codePointAt(0);
+        if (
+          code !== undefined &&
+          (code < 0x20 ||
+            (code >= 0x7f && code <= 0x9f) ||
+            (unit.length === 1 && code >= 0xd800 && code <= 0xdfff))
+        ) {
+          formatted +=
+            code <= 0xff
+              ? `\\x${code.toString(16).padStart(2, "0")}`
+              : `\\u${code.toString(16).padStart(4, "0")}`;
+        } else {
+          formatted += unit;
+        }
+        break;
+      }
+    }
+  }
+  return formatted;
+}
+
 export interface Dependencies {
   readLogs: () => AsyncIterable<z.infer<typeof logSchema>>;
 }
@@ -74,7 +120,7 @@ const lookup = define.command("lookup")({
           failures: {
             notFound: ({ id }) =>
               text.lines([
-                `User ${id} not found`,
+                `User ${formatUserIdForText(id)} not found`,
                 "",
                 "Check the user identifier",
               ]),

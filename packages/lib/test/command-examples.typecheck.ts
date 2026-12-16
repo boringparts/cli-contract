@@ -157,10 +157,31 @@ const leaf = define({
   },
 });
 
+const rootSchemaVersion: "7" = root.manifest.schemaVersion;
+const leafSchemaVersion: "7" = leaf.manifest.schemaVersion;
+// @ts-expect-error Manifest schemaVersion is now "7", not "6".
+const legacyRootSchemaVersion: "6" = root.manifest.schemaVersion;
+// @ts-expect-error Hierarchy manifest schemaVersion is now "7", not "6".
+const legacyLeafSchemaVersion: "6" = leaf.manifest.schemaVersion;
+
 const manifestExample: CommandExampleManifest = {
   argv: ["inspect", "--count=4"],
+};
+const manifestExampleWithMode: CommandExampleManifest<"structured" | "text"> = {
+  argv: ["inspect", "--output=text", "--count=4"],
+  outputMode: "text",
+};
+const legacyManifestExample: CommandExampleManifest = {
+  argv: ["inspect", "--count=4"],
+  // @ts-expect-error CommandExampleManifest v7 removed the shell property.
   shell: "'workspace' 'inspect' '--count=4'",
 };
+const firstRootExample = root.manifest.commands.inspect.examples?.[0];
+const firstLeafExample = leaf.manifest.commands.inspect.examples?.[0];
+// @ts-expect-error Manifest command examples no longer expose a shell field.
+const legacyRootExampleShell: unknown = firstRootExample?.shell;
+// @ts-expect-error Leaf manifest command examples no longer expose a shell field.
+const legacyLeafExampleShell: unknown = firstLeafExample?.shell;
 
 const invalidEnumExampleInput = {
   count: "4",
@@ -355,6 +376,16 @@ define({
   },
 });
 
+void rootSchemaVersion;
+void leafSchemaVersion;
+void legacyRootSchemaVersion;
+void legacyLeafSchemaVersion;
 void manifestExample;
+void manifestExampleWithMode;
+void legacyManifestExample;
+void firstRootExample;
+void firstLeafExample;
+void legacyRootExampleShell;
+void legacyLeafExampleShell;
 void root;
 void leaf;

@@ -1,5 +1,13 @@
 import { spawn, spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import {
+  accessSync,
+  constants as fsConstants,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export type TaskGate = "check" | "check:heavy" | "check:full" | "fix";
@@ -7,7 +15,6 @@ export type TaskGate = "check" | "check:heavy" | "check:full" | "fix";
 type ScriptRole =
   | "quality:light"
   | "quality:heavy"
-  | "quality:conditional"
   | "quality:entry"
   | "work:development"
   | "work:repair"
@@ -16,12 +23,13 @@ type ScriptRole =
   | "work:lifecycle"
   | "work:on-demand";
 
-type TurboTask = {
+export type TurboTask = {
   readonly name: string;
   readonly fullName: string;
   readonly packageName: string;
   readonly tags: readonly string[];
   readonly executable: boolean;
+  readonly script?: string;
   readonly role?: ScriptRole;
 };
 
@@ -43,7 +51,6 @@ const turboTaskQuery =
 const validRoles = new Set<ScriptRole>([
   "quality:light",
   "quality:heavy",
-  "quality:conditional",
   "quality:entry",
   "work:development",
   "work:repair",
@@ -75,17 +82,294 @@ function report(message: string): void {
   process.stderr.write(`${message}\n`);
 }
 
-type TurboCommand = readonly [string, ...string[]];
+export type TurboCommand = readonly [string, ...string[]];
+
+export type ResolveTurboCommandOptions = {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly execPath?: string;
+};
+
+export type PreparedCommand = {
+  readonly file: string;
+  readonly args: readonly string[];
+  readonly shell: false;
+  readonly windowsVerbatimArguments: boolean;
+};
+
+function envValueCaseInsensitive(
+  env: NodeJS.ProcessEnv,
+  name: string,
+): string | undefined {
+  const exact = env[name];
+  if (exact !== undefined) {
+    return exact;
+  }
+  const upperName = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upperName && value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Splits `PATH` (or Windows `Path`) entries using the target platform delimiter
+ * and strips outer quotes from Windows entries.
+ */
+export function pathDirectories(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): readonly string[] {
+  const raw =
+    platform === "win32" ? envValueCaseInsensitive(env, "PATH") : env.PATH;
+  if (raw === undefined || raw.length === 0) {
+    return [];
+  }
+  const separator = platform === "win32" ? ";" : ":";
+  return raw
+    .split(separator)
+    .map((entry) => {
+      const trimmed = entry.trim();
+      if (
+        platform === "win32" &&
+        trimmed.startsWith('"') &&
+        trimmed.endsWith('"') &&
+        trimmed.length >= 2
+      ) {
+        return trimmed.slice(1, -1);
+      }
+      return trimmed;
+    })
+    .filter((entry) => entry.length > 0);
+}
+
+function windowsPathExtensions(env: NodeJS.ProcessEnv): readonly string[] {
+  const raw = envValueCaseInsensitive(env, "PATHEXT");
+  if (raw === undefined || raw.trim() === "") {
+    return [".COM", ".EXE", ".BAT", ".CMD"];
+  }
+  const extensions = raw
+    .split(";")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return extensions.length > 0 ? extensions : [".COM", ".EXE", ".BAT", ".CMD"];
+}
+
+function findExecutableInDirectory(
+  directory: string,
+  name: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  if (platform === "win32") {
+    let entries: string[];
+    try {
+      entries = readdirSync(directory);
+    } catch {
+      return undefined;
+    }
+    const extensions = windowsPathExtensions(env);
+    const lowerName = name.toLowerCase();
+    const candidates = extensions.some((ext) =>
+      lowerName.endsWith(ext.toLowerCase()),
+    )
+      ? [lowerName]
+      : extensions.map((ext) => `${lowerName}${ext.toLowerCase()}`);
+    for (const candidateLower of candidates) {
+      const match = entries.find(
+        (entry) => entry.toLowerCase() === candidateLower,
+      );
+      if (match === undefined) {
+        continue;
+      }
+      const fullPath = join(directory, match);
+      if (isExistingFile(fullPath)) {
+        return fullPath;
+      }
+    }
+    return undefined;
+  }
+
+  const candidate = join(directory, name);
+  if (!isExistingFile(candidate)) {
+    return undefined;
+  }
+  try {
+    accessSync(candidate, fsConstants.X_OK);
+    return candidate;
+  } catch {
+    return undefined;
+  }
+}
+
+function findExecutableInDirectories(
+  directories: readonly string[],
+  name: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  for (const directory of directories) {
+    const found = findExecutableInDirectory(directory, name, platform, env);
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  return undefined;
+}
+
+function isPnpmExecutable(filePath: string): boolean {
+  const base = basename(filePath).toLowerCase();
+  return (
+    base === "pnpm" ||
+    base === "pnpm.cjs" ||
+    base === "pnpm.js" ||
+    base === "pnpm.mjs" ||
+    base === "pnpm.exe" ||
+    base === "pnpm.cmd" ||
+    base === "pnpm.bat"
+  );
+}
+
+/**
+ * Resolves how to invoke Turbo for a workspace across Linux, macOS, and Windows.
+ */
+export function resolveTurboCommand(
+  cwd: string,
+  options?: ResolveTurboCommandOptions,
+): TurboCommand {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
+  const execPath = options?.execPath ?? process.execPath;
+
+  try {
+    const workspaceRequire = createRequire(resolve(cwd, "package.json"));
+    const turboScript = workspaceRequire.resolve("turbo/bin/turbo");
+    if (isExistingFile(turboScript)) {
+      return [execPath, turboScript];
+    }
+  } catch {
+    // Fall back to local .bin or PATH lookup when turbo is not installed locally.
+  }
+
+  const localBinTurbo = findExecutableInDirectories(
+    [resolve(cwd, "node_modules", ".bin")],
+    "turbo",
+    platform,
+    env,
+  );
+  if (localBinTurbo !== undefined) {
+    return [localBinTurbo];
+  }
+
+  const searchDirs = pathDirectories(env, platform);
+  const pathTurbo = findExecutableInDirectories(
+    searchDirs,
+    "turbo",
+    platform,
+    env,
+  );
+  if (pathTurbo !== undefined) {
+    return [pathTurbo];
+  }
+
+  const npmExecPath =
+    platform === "win32"
+      ? envValueCaseInsensitive(env, "npm_execpath")
+      : env.npm_execpath;
+  if (
+    npmExecPath !== undefined &&
+    isPnpmExecutable(npmExecPath) &&
+    isExistingFile(npmExecPath)
+  ) {
+    return /\.(c|m)?js$/i.test(npmExecPath)
+      ? [execPath, npmExecPath, "exec", "turbo"]
+      : [npmExecPath, "exec", "turbo"];
+  }
+
+  const pathPnpm = findExecutableInDirectories(
+    searchDirs,
+    "pnpm",
+    platform,
+    env,
+  );
+  if (pathPnpm !== undefined) {
+    return [pathPnpm, "exec", "turbo"];
+  }
+
+  return ["turbo"];
+}
+
+function quoteWindowsCmdArgument(argument: string): string {
+  // Without quotes or env-expansion tokens, double-quoting keeps spaces and query braces literal across cmd /c and .cmd %*.
+  if (!/["%!]/.test(argument)) {
+    return `"${argument.replace(/(\\*)$/, "$1$1")}"`;
+  }
+  const crtQuoted = `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1")}"`;
+  return crtQuoted.replace(/([()[\]%!^"`<>&|;, *?=])/g, "^$1");
+}
+
+/**
+ * Prepares a resolved Turbo command for safe execution without shell word-splitting.
+ */
+export function prepareTurboSpawn(
+  command: TurboCommand,
+  args: readonly string[],
+  options?: {
+    readonly platform?: NodeJS.Platform;
+    readonly env?: NodeJS.ProcessEnv;
+  },
+): PreparedCommand {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
+  const [executable, ...prefixArgs] = command;
+  const combinedArgs = [...prefixArgs, ...args];
+
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(executable)) {
+    const comspec = envValueCaseInsensitive(env, "ComSpec") ?? "cmd.exe";
+    // Node.js rejects direct .cmd/.bat spawns with EINVAL when shell is false; wrap via cmd.exe /d /s /c with verbatim arguments.
+    const quotedExecutable = `"${executable.replaceAll('"', "")}"`;
+    const commandLine = [
+      quotedExecutable,
+      ...combinedArgs.map(quoteWindowsCmdArgument),
+    ].join(" ");
+    return {
+      file: comspec,
+      args: ["/d", "/s", "/c", `"${commandLine}"`],
+      shell: false,
+      windowsVerbatimArguments: true,
+    };
+  }
+
+  return {
+    file: executable,
+    args: combinedArgs,
+    shell: false,
+    windowsVerbatimArguments: false,
+  };
+}
 
 function runCaptured(
   cwd: string,
   args: readonly string[],
-  command: TurboCommand = ["pnpm", "exec", "turbo"],
+  command?: TurboCommand,
 ): CommandResult {
-  const result = spawnSync(command[0], [...command.slice(1), ...args], {
+  const prepared = prepareTurboSpawn(command ?? resolveTurboCommand(cwd), args);
+  const result = spawnSync(prepared.file, [...prepared.args], {
     cwd,
     encoding: "utf8",
     maxBuffer: maxTurboOutputBytes,
+    shell: prepared.shell,
+    windowsVerbatimArguments: prepared.windowsVerbatimArguments,
   });
 
   return {
@@ -96,17 +380,21 @@ function runCaptured(
   };
 }
 
-function runVisible(cwd: string, args: readonly string[]): Promise<number> {
+function runVisible(
+  cwd: string,
+  args: readonly string[],
+  command?: TurboCommand,
+): Promise<number> {
   return new Promise((resolveStatus) => {
-    const command =
-      process.platform === "win32"
-        ? "pnpm"
-        : resolve(cwd, "node_modules/.bin/turbo");
-    const commandArgs =
-      process.platform === "win32" ? ["exec", "turbo", ...args] : args;
-    const child = spawn(command, commandArgs, {
+    const prepared = prepareTurboSpawn(
+      command ?? resolveTurboCommand(cwd),
+      args,
+    );
+    const child = spawn(prepared.file, [...prepared.args], {
       cwd,
       detached: process.platform !== "win32",
+      shell: prepared.shell,
+      windowsVerbatimArguments: prepared.windowsVerbatimArguments,
       stdio: "inherit",
     });
     let interruptedBy: NodeJS.Signals | undefined;
@@ -186,7 +474,8 @@ function protectedVerificationTask(task: TurboTask): boolean {
     task.name === "verule" ||
     task.name === "lint" ||
     task.name === "typecheck" ||
-    task.name === "format:check"
+    task.name === "format:check" ||
+    task.name === "product:verify"
   );
 }
 
@@ -234,13 +523,19 @@ function assignRole(
     );
     return undefined;
   }
+  if (task.fullName === "//#product:verify" && scriptRole !== "quality:heavy") {
+    diagnostics.push(
+      `${task.fullName} is the root artifact verification task and must use role quality:heavy, but uses ${scriptRole}`,
+    );
+    return undefined;
+  }
 
   return scriptRole;
 }
 
-function readTaskDirectory(
+export function readTaskDirectory(
   cwd: string,
-  entryCommand: string,
+  entryCommand = defaultEntryCommand,
   turboCommand?: TurboCommand,
 ): {
   readonly tasks: readonly TurboTask[];
@@ -325,6 +620,7 @@ function readTaskDirectory(
         packageName: packageItem.name,
         tags,
         executable,
+        ...(isNonEmptyString(script) ? { script } : {}),
       };
       if (publicGateTask(taskWithoutRole)) {
         const expectedCommand = `${entryCommand} ${name}`;
@@ -440,9 +736,7 @@ function validateLayerClosure(
       const scope =
         layer.role === "quality:light" && dependency.role === "quality:heavy"
           ? "the light check must not indirectly start heavy verification"
-          : dependency.role === "quality:conditional"
-            ? "regular verification must not indirectly start conditional verification"
-            : `indirectly starting role ${dependency.role} is not allowed`;
+          : `indirectly starting role ${dependency.role} is not allowed`;
       diagnostics.push(
         `${layer.label} task graph includes ${dependency.fullName}: ${scope}`,
       );
@@ -489,13 +783,11 @@ export function inspectTaskGate(
     readonly layer: GateLayer;
     readonly tasks: readonly TurboTask[];
   }[];
-  readonly conditionalTasks: readonly TurboTask[];
 } {
   if (!publicGateNames.has(gate)) {
     return {
       diagnostics: [`Unknown public gate: ${String(gate)}`],
       plans: [],
-      conditionalTasks: [],
     };
   }
 
@@ -504,7 +796,6 @@ export function inspectTaskGate(
     return {
       diagnostics: directory.diagnostics,
       plans: [],
-      conditionalTasks: [],
     };
   }
   const tasksByName = new Map(
@@ -544,59 +835,72 @@ export function inspectTaskGate(
     diagnostics.push(
       ...validateLayerClosure(layer, dryRun.taskIds, tasksByName),
     );
-    if (
-      layer.role === "quality:light" &&
-      !dryRun.taskIds.some(
-        (taskId) => tasksByName.get(taskId)?.executable === true,
-      )
-    ) {
-      diagnostics.push(
-        "The light check selected no valid tasks; declare quality:light on the actual verification tasks",
-      );
+    if (dryRun.diagnostics.length === 0) {
+      if (
+        !dryRun.taskIds.some(
+          (taskId) => tasksByName.get(taskId)?.executable === true,
+        )
+      ) {
+        diagnostics.push(
+          `${layer.label} selected no valid executable tasks; declare ${layer.role} on the actual tasks`,
+        );
+      }
+      if (layer.role === "quality:heavy") {
+        const productVerify = tasksByName.get("//#product:verify");
+        if (productVerify === undefined) {
+          diagnostics.push(
+            "Heavy check is missing required artifact verification task //#product:verify",
+          );
+        } else if (
+          productVerify.role !== "quality:heavy" ||
+          !dryRun.taskIds.includes("//#product:verify")
+        ) {
+          diagnostics.push(
+            "Heavy check must include //#product:verify with role quality:heavy",
+          );
+        }
+      }
     }
     plans.push({ layer, tasks: selected });
   }
 
-  const conditionalTasks = directory.tasks.filter(
-    (task) => task.role === "quality:conditional",
-  );
-  return { diagnostics, plans, conditionalTasks };
+  return { diagnostics, plans };
 }
 
 export async function runTaskGate(
   gate: TaskGate,
   cwd = process.cwd(),
   entryCommand = defaultEntryCommand,
+  turboCommand?: TurboCommand,
 ): Promise<number> {
-  const { diagnostics, plans, conditionalTasks } = inspectTaskGate(
+  const { diagnostics, plans } = inspectTaskGate(
     gate,
     cwd,
     entryCommand,
+    turboCommand,
   );
   if (diagnostics.length > 0) {
     report(diagnostics.join("\n"));
     return 1;
   }
 
-  if (gate !== "fix" && conditionalTasks.length > 0) {
-    report(
-      `Conditional verification not run: ${conditionalTasks.map((task) => task.fullName).join(", ")}`,
-    );
-  }
-
   for (const plan of plans) {
     if (plan.tasks.length === 0) {
-      report(`${plan.layer.label} selected no tasks; skipping execution`);
-      continue;
+      report(`${plan.layer.label} selected no tasks to execute`);
+      return 1;
     }
-    const status = await runVisible(cwd, [
-      "run",
-      ...plan.tasks.map((task) => task.fullName),
-      "--continue=dependencies-successful",
-      gate === "fix" ? "--output-logs=full" : "--output-logs=errors-only",
-      "--log-order=grouped",
-      "--log-prefix=task",
-    ]);
+    const status = await runVisible(
+      cwd,
+      [
+        "run",
+        ...plan.tasks.map((task) => task.fullName),
+        "--continue=dependencies-successful",
+        gate === "fix" ? "--output-logs=full" : "--output-logs=errors-only",
+        "--log-order=grouped",
+        "--log-prefix=task",
+      ],
+      turboCommand,
+    );
     if (status !== 0) {
       return status;
     }
@@ -633,10 +937,19 @@ export async function runTaskGateCli(
   }
 }
 
+function realpathOrResolve(filePath: string): string {
+  const resolved = resolve(filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 const mainFile = process.argv[1];
 if (
   mainFile !== undefined &&
-  pathToFileURL(resolve(mainFile)).href === import.meta.url
+  pathToFileURL(realpathOrResolve(mainFile)).href === import.meta.url
 ) {
   void runTaskGateCli();
 }

@@ -13,6 +13,7 @@ import type {
 } from "./contract-discovery.ts";
 import { ContractExecutionError } from "./contract-execution-error.ts";
 import { isSingleLineText } from "./description.ts";
+import { projectCommandExampleHelpEntries } from "./example-shell-projection.ts";
 import { isPlainRecord } from "./json-value.ts";
 
 const helpCapabilityType = Symbol("HelpCapability.type");
@@ -958,6 +959,7 @@ export interface HelpProjectionChild {
 }
 
 export type HelpProjectionInput = Readonly<{
+  readonly rootName: string;
   readonly command: Readonly<{
     readonly description: string;
     readonly synopsis: string;
@@ -1045,7 +1047,9 @@ export function renderCommandHelp(input: HelpProjectionInput): string {
   appendHelpSegment(
     segments,
     headings?.examples,
-    input.command.examples.map((example) => helpLine(example.shell)),
+    input.command.examples.flatMap((example) =>
+      projectCommandExampleHelpEntries(input.rootName, example.argv),
+    ),
   );
   appendHelpSegment(
     segments,

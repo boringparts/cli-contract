@@ -1,13 +1,14 @@
-import { spawnSync } from "node:child_process";
 import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, resolve } from "node:path";
+import { release as osRelease, tmpdir } from "node:os";
+import { resolve } from "node:path";
 
 import { verifyAuthoringDiagnosticCases } from "./authoring-diagnostic-cases.ts";
 import {
+  installIsolatedDependencies,
   parseJsonObject,
   readRuntimeMetadata,
   requiredString,
+  runTscCommand,
 } from "./runtime-metadata.ts";
 
 const repositoryRoot = resolve(import.meta.dirname, "..");
@@ -138,11 +139,7 @@ async function verifyCompilerAndNodeTypes(
       "public-contract-discovery.ts",
       "valid-help-fact-templates.ts",
     ]);
-    runCommand(
-      "pnpm",
-      ["install", "--ignore-scripts", "--prefer-offline"],
-      project,
-    );
+    installIsolatedDependencies(project);
     const installedNodeTypes = parseJsonObject(
       await readFile(
         resolve(project, "node_modules/@types/node/package.json"),
@@ -183,6 +180,11 @@ async function verifyCompilerAndNodeTypes(
         );
       }
     }
+  } catch (error) {
+    process.stderr.write(
+      `TypeScript consumer matrix context: platform=${process.platform} (${osRelease()}), node=${process.versions.node}, compiler=${compilerVersion}, nodeTypes=${nodeTypesTarget.specifier}, project=${project}\n`,
+    );
+    throw error;
   } finally {
     await rm(project, { recursive: true, force: true });
   }
@@ -212,11 +214,7 @@ async function verifyExportableDeclarations(
     resolve(project, producerConfig),
     `${JSON.stringify(declarationTsconfigFor(resolution, producerFixture))}\n`,
   );
-  runCommand(
-    resolve(project, "node_modules/.bin/tsc"),
-    ["--project", producerConfig, "--pretty", "false"],
-    project,
-  );
+  runTscCommand(project, ["--project", producerConfig, "--pretty", "false"]);
 
   await compileFixture(project, resolution, consumerFixture);
 }
@@ -245,11 +243,7 @@ async function compileFixture(
     resolve(project, tsconfig),
     `${JSON.stringify(tsconfigFor(resolution, fixture))}\n`,
   );
-  runCommand(
-    resolve(project, "node_modules/.bin/tsc"),
-    ["--project", tsconfig, "--pretty", "false"],
-    project,
-  );
+  runTscCommand(project, ["--project", tsconfig, "--pretty", "false"]);
 }
 
 function tsconfigFor(
@@ -290,23 +284,6 @@ function declarationTsconfigFor(
     },
     files: [fixture],
   };
-}
-
-function runCommand(
-  command: string,
-  args: readonly string[],
-  cwd: string,
-): void {
-  const result = spawnSync(command, args, {
-    cwd,
-    encoding: "utf8",
-  });
-  if (result.error !== undefined) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(
-      `${basename(command)} ${args.join(" ")} failed with status ${result.status ?? "unknown"}\n${result.stderr}\n${result.stdout}`,
-    );
-  }
 }
 
 await main();

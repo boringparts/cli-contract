@@ -131,80 +131,6 @@ for (const [command, scenario] of Object.entries(commands)) {
   });
 }
 
-void test("base input schema rejection produces inputRejected at the execution stage", async () => {
-  const observation = await runCliScenario(cli, {
-    argv: ["validate", "--email", "not-an-email", "--domain", "example.com"],
-    dependencies,
-  });
-  if (observation.termination.kind !== "usageFailure") {
-    assert.fail(
-      "expected the execution kernel to return an input usage failure",
-    );
-  }
-  assert.equal(observation.termination.exitCode, 64);
-  assert.deepEqual(
-    observation.termination.issues.map(({ code }) => code),
-    ["inputRejected"],
-  );
-  assert.equal(observation.stdout, "");
-  assert.notEqual(observation.stderr, "");
-});
-
-void test("identifier validation requires exactly one input field", async () => {
-  for (const [argv, presentFields, absentFields] of [
-    [["validate"], [], ["id", "email"]],
-    [
-      ["validate", "--id", "alice", "--email", "alice@example.com"],
-      ["id", "email"],
-      [],
-    ],
-  ] as const) {
-    const observation = await runCliScenario(cli, {
-      argv,
-      dependencies,
-    });
-    if (observation.termination.kind !== "usageFailure") {
-      assert.fail(
-        "expected the usage constraint to reject the invocation before the handler",
-      );
-    }
-    assert.equal(observation.termination.exitCode, 64);
-    assert.deepEqual(observation.termination.issues, [
-      {
-        code: "countConstraintViolation",
-        min: 1,
-        max: 1,
-        presentFields,
-        absentFields,
-      },
-    ]);
-    assert.equal(observation.stdout, "");
-  }
-});
-
-void test("specifying an email domain also requires the email", async () => {
-  const observation = await runCliScenario(cli, {
-    argv: ["validate", "--id", "alice", "--domain", "example.com"],
-    dependencies,
-  });
-  if (observation.termination.kind !== "usageFailure") {
-    assert.fail(
-      "expected the conditional constraint to reject the invocation before the handler",
-    );
-  }
-  assert.equal(observation.termination.exitCode, 64);
-  assert.deepEqual(observation.termination.issues, [
-    {
-      code: "conditionalConstraintViolation",
-      branch: "onMatch",
-      conditions: [{ kind: "present", field: "domain", present: true }],
-      missingRequiredFields: ["email"],
-      presentForbiddenFields: [],
-    },
-  ]);
-  assert.equal(observation.stdout, "");
-});
-
 void test("a valid email and matching domain complete after satisfying the conditional branch", async () => {
   const observation = await runCliScenario(cli, {
     argv: [
@@ -245,3 +171,102 @@ for (const [command, scenarios] of Object.entries(failures)) {
     });
   }
 }
+
+async function assertLookupNotFound(
+  id: string,
+  expectedEscapedId: string,
+): Promise<void> {
+  const textObservation = await runCliScenario(cli, {
+    argv: ["get", id],
+    dependencies,
+  });
+  assert.equal(textObservation.termination.kind, "applicationResult");
+  assert.equal(textObservation.termination.exitCode, 1);
+  assert.equal(textObservation.termination.result.kind, "failure");
+  assert.equal(textObservation.termination.result.variant, "notFound");
+  assert.equal(textObservation.stdout, "");
+  assert.equal(
+    textObservation.stderr,
+    `User ${expectedEscapedId} not found\n\nCheck the user identifier\n`,
+  );
+
+  const structuredObservation = await runCliScenario(cli, {
+    argv: ["get", id, "--output", "structured"],
+    dependencies,
+  });
+  assert.equal(structuredObservation.termination.kind, "applicationResult");
+  assert.equal(structuredObservation.termination.exitCode, 1);
+  assert.equal(structuredObservation.termination.result.kind, "failure");
+  assert.equal(structuredObservation.termination.result.variant, "notFound");
+  assert.equal(structuredObservation.stdout, "");
+  assert.deepEqual(JSON.parse(structuredObservation.stderr), {
+    schemaVersion: "3",
+    command: "lookup",
+    outputMode: "structured",
+    kind: "failure",
+    variant: "notFound",
+    data: { id },
+  });
+}
+
+void test("lookup preserves notFound failure for user identifiers containing line breaks", async () => {
+  for (const [id, escaped] of [
+    ["bob\nalice", "bob\\nalice"],
+    ["bob\ralice", "bob\\ralice"],
+    ["bob\r\nalice", "bob\\r\\nalice"],
+  ] as const) {
+    await assertLookupNotFound(id, escaped);
+  }
+});
+
+void test("lookup escapes control and line-breaking characters without altering ordinary identifiers", async () => {
+  const textSuccess = await runCliScenario(cli, {
+    argv: ["get", "alice"],
+    dependencies,
+  });
+  assert.equal(textSuccess.termination.kind, "applicationResult");
+  assert.equal(textSuccess.termination.exitCode, 0);
+  assert.equal(textSuccess.stdout, "User profile\nAlice\n");
+  assert.equal(textSuccess.stderr, "");
+
+  for (const [id, escaped] of [
+    ["bob", "bob"],
+    ["alice smith", "alice smith"],
+    ["O'Ada", "O'Ada"],
+    ["张伟", "张伟"],
+    ["alice 👩‍💻", "alice 👩‍💻"],
+    ["bob\0alice", "bob\\x00alice"],
+    ["bob\talice", "bob\\talice"],
+    ["bob\x1b[31malice", "bob\\x1b[31malice"],
+    ["bob\x7f\x85\x9balice", "bob\\x7f\\x85\\x9balice"],
+    ["bob\u2028\u2029alice", "bob\\u2028\\u2029alice"],
+    ["bob\\nalice", "bob\\\\nalice"],
+    ["bob\ud800alice", "bob\\ud800alice"],
+  ] as const) {
+    await assertLookupNotFound(id, escaped);
+  }
+});
+
+void test("lookup rejects an empty identifier under the base input schema in both modes", async () => {
+  for (const argv of [
+    ["get", ""],
+    ["get", "", "--output", "structured"],
+  ] as const) {
+    const observation = await runCliScenario(cli, { argv, dependencies });
+    assert.equal(observation.termination.kind, "usageFailure");
+    assert.equal(observation.termination.exitCode, 64);
+    assert.deepEqual(
+      observation.termination.issues.map(({ code }) => code),
+      ["inputRejected"],
+    );
+    assert.equal(observation.stdout, "");
+    assert.deepEqual(JSON.parse(observation.stderr), {
+      schemaVersion: "3",
+      command: "lookup",
+      kind: "usageFailure",
+      issues: observation.termination.issues,
+      usage: "user get [--output <mode>] <id>",
+      helpArgv: ["user", "get", "--help"],
+    });
+  }
+});

@@ -37,10 +37,6 @@
     "//#check:heavy": {
       "tags": ["quality:entry"]
     },
-    "//#check:workspace": {
-      "cache": false,
-      "tags": ["quality:conditional"]
-    },
     "//#fix": {
       "tags": ["work:repair"]
     },
@@ -62,9 +58,22 @@
       "tags": ["work:repair"]
     },
     "//#product:verify": {
-      "dependsOn": ["@cli-contract/example#build"],
+      "dependsOn": [
+        "@boringparts/cli-contract#build",
+        "@cli-contract/example#build"
+      ],
+      "passThroughEnv": [
+        "CLI_CONTRACT_VERIFY_TARBALL",
+        "CLI_CONTRACT_VERIFY_SHA256",
+        "CLI_CONTRACT_VERIFY_PACK_DIR",
+        "CLI_CONTRACT_VERIFY_SCOPE"
+      ],
       "cache": false,
       "tags": ["quality:heavy"]
+    },
+    "//#test": {
+      "outputs": [],
+      "tags": ["quality:light"]
     },
     "//#typecheck": {
       "outputs": [],

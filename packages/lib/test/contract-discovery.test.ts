@@ -299,7 +299,7 @@ void test("public discovery query uses canonical paths and projects one exact se
   const directory = queryCliContract(cli, { path: [] });
   assert.equal(directory.kind, "directory");
   if (directory.kind !== "directory") return;
-  assert.equal(directory.schemaVersion, "6");
+  assert.equal(directory.schemaVersion, "7");
   assert.deepEqual(
     directory.children.map((child) => child.path),
     [["tools"]],
@@ -319,7 +319,7 @@ void test("public discovery query uses canonical paths and projects one exact se
   const summary = queryCliContract(cli, { path: ["tools", "inspect"] });
   assert.equal(summary.kind, "summary");
   if (summary.kind !== "summary") return;
-  assert.equal(summary.schemaVersion, "6");
+  assert.equal(summary.schemaVersion, "7");
   assert.deepEqual(summary.path, ["tools", "inspect"]);
   assert.equal(summary.outputs.default, "text");
   assert.deepEqual(summary.fields[0], {
@@ -344,7 +344,7 @@ void test("public discovery query uses canonical paths and projects one exact se
   });
   assert.equal(inputDoc.kind, "input");
   if (inputDoc.kind === "input") {
-    assert.equal(inputDoc.schemaVersion, "6");
+    assert.equal(inputDoc.schemaVersion, "7");
     assert.equal(
       (inputDoc.fields[1] as { placeholder?: string } | undefined)?.placeholder,
       "item-id",
@@ -376,6 +376,7 @@ void test("public discovery query uses canonical paths and projects one exact se
   });
   assert.equal(failures.kind, "failures");
   if (failures.kind !== "failures") return;
+  assert.equal(failures.schemaVersion, "7");
   assert.deepEqual(Object.keys(failures.failures), ["missing"]);
   assert.equal("commands" in failures, false);
   assert.equal("usageFailure" in failures, false);
@@ -473,6 +474,7 @@ void test("public discovery query uses canonical paths and projects one exact se
   });
   assert.equal(success.kind, "success");
   if (success.kind !== "success") return;
+  assert.equal(success.schemaVersion, "7");
   assert.deepEqual(
     success.success,
     cli.manifest.commands.inspect.outputs.modes.structured.success,
@@ -494,6 +496,7 @@ void test("public discovery query uses canonical paths and projects one exact se
   });
   assert.equal(wire.kind, "wire");
   if (wire.kind !== "wire") return;
+  assert.equal(wire.schemaVersion, "7");
   assert.deepEqual(Object.keys(wire.wire.data ?? {}), ["found"]);
   assert.deepEqual(Object.keys(wire.wire.failure ?? {}), ["missing"]);
   assert.equal("usageFailure" in wire, false);
@@ -523,6 +526,7 @@ void test("public discovery query uses canonical paths and projects one exact se
   });
   assert.equal(records.kind, "records");
   if (records.kind !== "records") return;
+  assert.equal(records.schemaVersion, "7");
   assert.deepEqual(Object.keys(records.records), ["item"]);
   const validateRecord = new Ajv2020({ strict: false }).compile(
     records.records.item!.outputSchema,
@@ -732,8 +736,17 @@ void test("ordinary help lists only applicable schema calls", async () => {
   assert.ok(!help.includes("--schema=wire:textEvents"));
   assert.ok(help.includes("查询命令输入、输出方式和线表示。"));
   assert.ok(help.includes("workspace"));
+  const summary = queryCliContract(cli, { path: ["tools", "inspect"] });
+  assert.equal(summary.kind, "summary");
+  if (summary.kind !== "summary") return;
+  assert.deepEqual(summary.examples, cli.manifest.commands.inspect.examples);
   assert.ok(
-    help.includes(cli.manifest.commands.inspect.examples?.[0]?.shell ?? ""),
+    help.includes("  workspace tools inspect '--format=json' '--' sample\n"),
+  );
+  assert.ok(
+    help.includes(
+      "  workspace tools inspect '--output=structured' '--format=text' '--' fixed-mode\n",
+    ),
   );
 });
 

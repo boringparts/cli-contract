@@ -179,14 +179,28 @@ void test("nodeCliOutput rejects with the Writable error, callback error, or syn
 
 void test("isNodeBrokenPipe only detects Node EPIPE evidence and its cause chain", () => {
   const pipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+  const nested = new Error("outer", {
+    cause: new Error("middle", { cause: pipe }),
+  });
+  const cyclicA: { cause?: unknown } = {};
+  const cyclicB = { cause: cyclicA };
+  cyclicA.cause = cyclicB;
 
   assert.equal(isNodeBrokenPipe(pipe), true);
   assert.equal(
     isNodeBrokenPipe(new CliWriteError({ destination: "stdout", cause: pipe })),
     true,
   );
+  assert.equal(isNodeBrokenPipe(nested), true);
+  assert.equal(isNodeBrokenPipe(cyclicA), false);
   assert.equal(isNodeBrokenPipe({ code: "ECONNRESET" }), false);
+  assert.equal(isNodeBrokenPipe({ code: "ENOSPC" }), false);
+  assert.equal(isNodeBrokenPipe({ code: "EIO" }), false);
+  assert.equal(isNodeBrokenPipe({ code: "EOF" }), false);
   assert.equal(isNodeBrokenPipe(new Error("EPIPE")), false);
+  assert.equal(isNodeBrokenPipe(new Error("broken pipe")), false);
+  assert.equal(isNodeBrokenPipe(null), false);
+  assert.equal(isNodeBrokenPipe("EPIPE"), false);
 });
 
 void test("Node streaming preserves write errors and advances only while the Writable has capacity", async () => {
@@ -374,3 +388,288 @@ void test("Node streaming preserves write errors and advances only while the Wri
   completeWrite?.(pipe);
   await rejected;
 });
+
+function createStreamProbeCli(options?: {
+  readonly waitForNextRecord?: () => Promise<void>;
+  readonly onCleanup?: () => void;
+  readonly failTerminal?: boolean;
+}) {
+  const state = { pulled: 0, cleaned: false };
+  const cli = defineCli()({
+    root: "list",
+    help: englishHelpCapability(),
+    usageFailureExitCode: 64,
+    commands: {
+      list: {
+        kind: "rootCommand",
+        name: "list",
+        description: "List items",
+        input: z.object({}),
+        outputs: (mode) => ({
+          default: "structured",
+          modes: {
+            structured: mode
+              .stream({
+                records: {
+                  item: {
+                    description: "Item",
+                    schema: z.object({}),
+                  },
+                },
+                failures: {
+                  stopped: {
+                    description: "Stopped",
+                    schema: z.object({}),
+                    exitCode: 1,
+                  },
+                },
+                async *handler({ outcome }) {
+                  try {
+                    state.pulled += 1;
+                    yield outcome.record.item({});
+                    await options?.waitForNextRecord?.();
+                    if (options?.failTerminal) {
+                      return outcome.failure.stopped({});
+                    }
+                    state.pulled += 1;
+                    yield outcome.record.item({});
+                    return outcome.streamSuccess();
+                  } finally {
+                    state.cleaned = true;
+                    options?.onCleanup?.();
+                  }
+                },
+              })
+              .structured({ description: "Structured output" }),
+          },
+        }),
+      },
+    },
+  });
+  return { cli, state };
+}
+
+void test(
+  "Node streaming distinguishes stderr EPIPE, non-EPIPE write errors, pending-pull EPIPE priority, and handler-thrown EPIPE",
+  { timeout: 5000 },
+  async () => {
+    // 1a. Atomic stderr EPIPE preserves destination === "stderr" even though isNodeBrokenPipe is true.
+    const stderrPipe = Object.assign(new Error("stderr EPIPE"), {
+      code: "EPIPE",
+    });
+    const atomicFailureCli = defineCli()({
+      root: "check",
+      help: englishHelpCapability(),
+      usageFailureExitCode: 64,
+      commands: {
+        check: {
+          kind: "rootCommand",
+          name: "check",
+          description: "Check item",
+          input: z.object({}),
+          outputs: (mode) => ({
+            default: "structured",
+            modes: {
+              structured: mode
+                .atomic({
+                  success: { kind: "completion" },
+                  failures: {
+                    denied: {
+                      description: "Denied",
+                      schema: z.object({}),
+                      exitCode: 1,
+                    },
+                  },
+                  handler: ({ outcome }) => outcome.failure.denied({}),
+                })
+                .structured({ description: "Structured output" }),
+            },
+          }),
+        },
+      },
+    });
+    const okStdout = new ControlledWritable();
+    const brokenAtomicStderr = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(stderrPipe);
+      },
+    });
+    await assert.rejects(
+      executeCli(atomicFailureCli, {
+        invocation: parseCliInvocation(atomicFailureCli, []),
+        dependencies: undefined,
+        write: nodeCliOutput({
+          stdout: asWritable(okStdout),
+          stderr: brokenAtomicStderr,
+        }),
+      }),
+      (error) => {
+        assert.ok(error instanceof CliWriteError);
+        assert.equal(error.destination, "stderr");
+        assert.equal(error.cause, stderrPipe);
+        assert.equal(isNodeBrokenPipe(error), true);
+        return true;
+      },
+    );
+
+    // 1b. Streamed channel switch from stdout to failing stderr preserves destination === "stderr".
+    const streamStderrProbe = createStreamProbeCli({ failTerminal: true });
+    const streamOkStdout = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    const brokenStreamStderr = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(stderrPipe);
+      },
+    });
+    await assert.rejects(
+      executeCli(streamStderrProbe.cli, {
+        invocation: parseCliInvocation(streamStderrProbe.cli, []),
+        dependencies: undefined,
+        write: nodeCliOutput({
+          stdout: streamOkStdout,
+          stderr: brokenStreamStderr,
+        }),
+      }),
+      (error) => {
+        assert.ok(error instanceof CliWriteError);
+        assert.equal(error.destination, "stderr");
+        assert.equal(error.cause, stderrPipe);
+        assert.equal(isNodeBrokenPipe(error), true);
+        return true;
+      },
+    );
+    assert.equal(streamStderrProbe.state.cleaned, true);
+
+    // 2. Non-EPIPE stdout write failure (ENOSPC) stops pulling, cleans up generator, omits streamSuccess, and is not broken-pipe.
+    const diskFull = Object.assign(new Error("no space left"), {
+      code: "ENOSPC",
+    });
+    const enospcProbe = createStreamProbeCli();
+    const enospcChunks: string[] = [];
+    let enospcWrites = 0;
+    const enospcStdout = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        enospcChunks.push(chunk.toString("utf8"));
+        enospcWrites += 1;
+        callback(enospcWrites === 2 ? diskFull : null);
+      },
+    });
+    await assert.rejects(
+      executeCli(enospcProbe.cli, {
+        invocation: parseCliInvocation(enospcProbe.cli, []),
+        dependencies: undefined,
+        write: nodeCliOutput({
+          stdout: enospcStdout,
+          stderr: asWritable(new ControlledWritable()),
+        }),
+      }),
+      (error) => {
+        assert.ok(error instanceof CliWriteError);
+        assert.equal(error.destination, "stdout");
+        assert.equal(error.cause, diskFull);
+        assert.equal(isNodeBrokenPipe(error), false);
+        return true;
+      },
+    );
+    assert.equal(enospcProbe.state.pulled, 1);
+    assert.equal(enospcProbe.state.cleaned, true);
+    assert.equal(
+      enospcChunks.some((chunk) => chunk.includes("streamSuccess")),
+      false,
+    );
+
+    // 3. Write failure observed during a suspended pull aborts before yielding further records, cleans up, and wins over late/cleanup errors.
+    const pipe = Object.assign(new Error("closed pipe"), { code: "EPIPE" });
+    const pendingNext = Promise.withResolvers<void>();
+    const cleanupDefect = new Error("cleanup failed");
+    const pullAbortProbe = createStreamProbeCli({
+      waitForNextRecord: () => pendingNext.promise,
+      onCleanup: () => {
+        throw cleanupDefect;
+      },
+    });
+    const pullStdout = new ControlledWritable();
+    const originalPullWrite = pullStdout.write.bind(pullStdout);
+    pullStdout.write = (chunk, callback) => {
+      const accepted = originalPullWrite(chunk, callback);
+      queueMicrotask(() => pullStdout.complete());
+      return accepted;
+    };
+    const pullExecution = assert.rejects(
+      executeCli(pullAbortProbe.cli, {
+        invocation: parseCliInvocation(pullAbortProbe.cli, []),
+        dependencies: undefined,
+        write: nodeCliOutput({
+          stdout: asWritable(pullStdout),
+          stderr: asWritable(new ControlledWritable()),
+        }),
+      }),
+      (error) => {
+        assert.ok(error instanceof CliWriteError);
+        assert.equal(error.destination, "stdout");
+        assert.equal(error.cause, pipe);
+        assert.equal(isNodeBrokenPipe(error), true);
+        return true;
+      },
+    );
+    await nextTurn();
+    assert.equal(pullAbortProbe.state.pulled, 1);
+    assert.equal(pullAbortProbe.state.cleaned, false);
+    pullStdout.emit("error", pipe);
+    await nextTurn();
+    pendingNext.reject(new Error("late producer error"));
+    await pullExecution;
+    assert.equal(pullAbortProbe.state.pulled, 1);
+    assert.equal(pullAbortProbe.state.cleaned, true);
+    assert.equal(
+      pullStdout.chunks.some((chunk) => chunk.includes("streamSuccess")),
+      false,
+    );
+
+    // 4. Handler-thrown EPIPE is preserved unchanged (not CliWriteError) and wins over a subsequent pending write error.
+    const handlerPipe = Object.assign(new Error("upstream EPIPE"), {
+      code: "EPIPE",
+    });
+    const handlerErrorProbe = createStreamProbeCli({
+      waitForNextRecord: () => {
+        throw handlerPipe;
+      },
+    });
+    let pendingWriteCallback: ((error?: Error | null) => void) | undefined;
+    const handlerChunks: string[] = [];
+    const delayedStdout = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        handlerChunks.push(chunk.toString("utf8"));
+        pendingWriteCallback = callback;
+      },
+    });
+    const handlerRejected = assert.rejects(
+      executeCli(handlerErrorProbe.cli, {
+        invocation: parseCliInvocation(handlerErrorProbe.cli, []),
+        dependencies: undefined,
+        write: nodeCliOutput({
+          stdout: delayedStdout,
+          stderr: asWritable(new ControlledWritable()),
+        }),
+      }),
+      (error) => {
+        assert.equal(error, handlerPipe);
+        assert.equal(error instanceof CliWriteError, false);
+        assert.equal(isNodeBrokenPipe(error), true);
+        return true;
+      },
+    );
+    await nextTurn();
+    assert.equal(handlerErrorProbe.state.pulled, 1);
+    assert.equal(handlerErrorProbe.state.cleaned, true);
+    pendingWriteCallback?.(diskFull);
+    await handlerRejected;
+    assert.equal(
+      handlerChunks.some((chunk) => chunk.includes("streamSuccess")),
+      false,
+    );
+  },
+);

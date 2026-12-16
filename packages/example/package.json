@@ -1,6 +1,9 @@
 {
   "name": "@cli-contract/example",
   "private": true,
+  "bin": {
+    "user": "./dist/main.js"
+  },
   "type": "module",
   "exports": {
     ".": {
@@ -10,15 +13,18 @@
     }
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json --pretty false",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json --pretty false",
     "format:check": "oxfmt --list-different .",
     "format:write": "oxfmt --write .",
     "lint": "oxlint --quiet --format=unix --ignore-pattern node_modules .",
     "lint:fix": "oxlint --format=unix . --fix",
     "release:verify": "node --conditions=source scripts/verify-consumer.ts",
+    "report:shells": "node --conditions=source scripts/installed-command.ts --report-shells",
     "start": "node src/main.ts",
     "test": "node --test test/*.test.ts",
     "test:e2e": "node --test test/*.e2e.ts",
+    "test:scripts": "node --conditions=source --test scripts/*.test.ts",
+    "test:scripts:heavy": "node --conditions=source --test scripts/*.heavy.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit --pretty false",
     "verify:published": "node --conditions=source scripts/verify-consumer.ts --published"
   },

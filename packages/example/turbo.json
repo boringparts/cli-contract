@@ -39,6 +39,12 @@
       "cache": false,
       "tags": ["work:release"]
     },
+    "report:shells": {
+      "inputs": [],
+      "outputs": [],
+      "cache": false,
+      "tags": ["work:on-demand"]
+    },
     "start": {
       "inputs": [],
       "outputs": [],
@@ -52,6 +58,18 @@
       "tags": ["quality:light"]
     },
     "test:e2e": {
+      "dependsOn": ["build"],
+      "inputs": [],
+      "outputs": [],
+      "cache": false,
+      "tags": ["quality:heavy"]
+    },
+    "test:scripts": {
+      "dependsOn": ["^build"],
+      "outputs": [],
+      "tags": ["quality:light"]
+    },
+    "test:scripts:heavy": {
       "dependsOn": ["build"],
       "inputs": [],
       "outputs": [],

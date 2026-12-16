@@ -1,6 +1,6 @@
 {
   "name": "@boringparts/cli-contract",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Catch unhandled CLI outcomes at compile time.",
   "keywords": [
     "cli",
@@ -44,7 +44,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json --pretty false && node scripts/link-example.ts",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json --pretty false && node scripts/link-example.ts",
     "format:check": "oxfmt --list-different .",
     "format:write": "oxfmt --write .",
     "lint": "oxlint --quiet --format=unix --ignore-pattern node_modules .",
