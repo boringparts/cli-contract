@@ -425,6 +425,17 @@ export function resolveShellInvocation(
   commandLine: string,
 ): ShellInvocation {
   if (shell === "pwsh") {
+    // Use -EncodedCommand (UTF-16LE Base64) to isolate commandLine on its own line
+    // against CreateProcess quoting/parsing quirks, and forward $LASTEXITCODE / $?
+    // because pwsh -Command squashes non-zero .ps1 exit codes (e.g. 2) to 1.
+    const script = [
+      "$LASTEXITCODE = $null",
+      commandLine,
+      "$__cliContractOk = $?",
+      "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+      "if (-not $__cliContractOk) { exit 1 }",
+      "exit 0",
+    ].join("\n");
     return {
       executable: "pwsh",
       args: [
@@ -433,9 +444,17 @@ export function resolveShellInvocation(
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
-        "-Command",
-        commandLine,
+        "-EncodedCommand",
+        Buffer.from(script, "utf16le").toString("base64"),
       ],
+    };
+  }
+  if (shell === "bash") {
+    // Skip startup files explicitly: macOS bash 3.2 treats Node spawnSync's
+    // socketpair stdin as a remote shell via isnetconn(stdin) and sources ~/.bashrc.
+    return {
+      executable: "bash",
+      args: ["--noprofile", "--norc", "-c", commandLine],
     };
   }
   if (shell === "zsh") {
@@ -445,7 +464,7 @@ export function resolveShellInvocation(
     };
   }
   return {
-    executable: shell,
+    executable: "sh",
     args: ["-c", commandLine],
   };
 }

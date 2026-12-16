@@ -339,24 +339,36 @@ void test("resolveShellInvocation, commandLookupStatement, and probeRequiredShel
   });
   assert.deepEqual(resolveShellInvocation("bash", "user --help"), {
     executable: "bash",
-    args: ["-c", "user --help"],
+    args: ["--noprofile", "--norc", "-c", "user --help"],
   });
   assert.deepEqual(resolveShellInvocation("zsh", "user --help"), {
     executable: "zsh",
     args: ["-d", "-f", "-c", "user --help"],
   });
-  assert.deepEqual(resolveShellInvocation("pwsh", "user --help"), {
-    executable: "pwsh",
-    args: [
-      "-NoLogo",
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-Command",
-      "user --help",
-    ],
-  });
+  const pwshInvocation = resolveShellInvocation("pwsh", "user --help");
+  assert.equal(pwshInvocation.executable, "pwsh");
+  assert.deepEqual(pwshInvocation.args.slice(0, 6), [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+  ]);
+  assert.equal(pwshInvocation.args.length, 7);
+  const encodedPayload = pwshInvocation.args[6];
+  assert.ok(encodedPayload !== undefined);
+  const decodedScript = Buffer.from(encodedPayload, "base64").toString(
+    "utf16le",
+  );
+  assert.deepEqual(decodedScript.split("\n"), [
+    "$LASTEXITCODE = $null",
+    "user --help",
+    "$__cliContractOk = $?",
+    "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "if (-not $__cliContractOk) { exit 1 }",
+    "exit 0",
+  ]);
 
   assert.equal(commandLookupStatement("sh", "user"), "command -v 'user'");
   assert.equal(commandLookupStatement("bash", "user"), "command -v 'user'");
